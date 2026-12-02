@@ -150,6 +150,45 @@ class CCSGNN(nn.Module):
         return p if self.co2 is None else torch.cat((p, self.co2(f0, f1, f2)), dim=1)
 
 
+class CCSGNNWellPressureHead(nn.Module):
+    """CCS-GNN with a zero-initialized, well-local pressure residual head.
+
+    The head only corrects pressure within one grid cell of an active well. It
+    is a targeted test of the hypothesis that the base field decoder smooths
+    injector-cell peaks. It is not a Peaceman model and does not assume
+    pressure is exactly proportional to q/k. ``well_count_zero_norm`` is the
+    normalized value of a physically zero well-count cell, computed from the
+    training-only input normalization statistics.
+    """
+    def __init__(self, cin, width, cout, well_count_zero_norm):
+        super().__init__()
+        if cout != len(STATE_KEYS):
+            raise ValueError("well pressure head expects the five CO2 state outputs")
+        self.base = CCSGNN(cin, width, cout)
+        hidden = max(width // 2, 8)
+        # Local predictors see permeability, porosity, current pressure, and
+        # the aggregate source/count channels. All channels use trainer stats.
+        self.local_pressure = nn.Sequential(
+            nn.Conv2d(6, hidden, 3, padding=1), nn.GELU(),
+            nn.Conv2d(hidden, hidden, 3, padding=1), nn.GELU(),
+            nn.Conv2d(hidden, 1, 1),
+        )
+        nn.init.zeros_(self.local_pressure[-1].weight)
+        nn.init.zeros_(self.local_pressure[-1].bias)
+        self.register_buffer("well_count_zero_norm",
+                             torch.tensor(float(well_count_zero_norm)))
+
+    def forward(self, x):
+        y = self.base(x)
+        # Channel 9 is well_count_map / 8 for aggregate_well_map_v1. Its
+        # normalized zero baseline is recorded at model construction.
+        well_mask = (x[:, 9:10] > self.well_count_zero_norm + 1e-5).to(x.dtype)
+        local_mask = F.max_pool2d(well_mask, kernel_size=3, stride=1, padding=1)
+        local_inputs = x[:, [0, 1, 2, 3, 8, 9]]
+        correction = self.local_pressure(local_inputs) * local_mask
+        return torch.cat((y[:, :1] + correction, y[:, 1:]), dim=1)
+
+
 class ConvLSTMCell(nn.Module):
     def __init__(self, channels, kernel_size=3):
         super().__init__()
@@ -280,15 +319,21 @@ class _ExtensionModelAdapter(nn.Module):
         return self.net(geology, state, controls)
 
 
-def make_model(name, width, cin=14, cout=len(STATE_KEYS)):
+def make_model(name, width, cin=14, cout=len(STATE_KEYS),
+               well_count_zero_norm=None):
     makers = {"unet": UNet, "ccs": CCSNet, "gnn": GridGNN,
               "fno": FNO, "ufno": UFNO, "ccs_gnn": CCSGNN,
+              "ccs_gnn_wellhead": CCSGNNWellPressureHead,
               "ccs_lstm": CCSConvLSTM, "gnn_lstm": GNNConvLSTM,
               "compact_unet": None, "fourier_mionet": None}
     if name not in makers:
         raise ValueError(f"unknown backbone {name}")
     if name in ("compact_unet", "fourier_mionet"):
         return _ExtensionModelAdapter(name, width, cin, cout)
+    if name == "ccs_gnn_wellhead":
+        if well_count_zero_norm is None:
+            raise ValueError("ccs_gnn_wellhead requires training-stat well_count_zero_norm")
+        return CCSGNNWellPressureHead(cin, width, cout, well_count_zero_norm)
     return makers[name](cin, width, cout)
 
 
@@ -695,7 +740,8 @@ def main():
     ap.add_argument("--data-dir", required=True)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--backbones", nargs="+", default=["unet", "ccs", "gnn", "fno", "ufno"],
-                    choices=["unet", "ccs", "gnn", "fno", "ufno", "ccs_gnn", "ccs_lstm", "gnn_lstm",
+                    choices=["unet", "ccs", "gnn", "fno", "ufno", "ccs_gnn", "ccs_gnn_wellhead",
+                             "ccs_lstm", "gnn_lstm",
                              "compact_unet", "fourier_mionet"])
     ap.add_argument("--seeds", nargs="+", type=int, default=[0, 1, 2])
     ap.add_argument("--epochs", type=int, default=60)
@@ -721,6 +767,9 @@ def main():
                     help="train-only absolute-pressure quantile used by pressure-tail loss")
     ap.add_argument("--resume", action=argparse.BooleanOptionalAction, default=True,
                     help="reuse completed seed checkpoints and metrics already in the output folder")
+    ap.add_argument("--warm-start-dir", default="",
+                    help="optional folder with matching co2_ccs_gnn_s{seed}.pt checkpoints; "
+                         "used only to initialize ccs_gnn_wellhead base weights")
     ap.add_argument("--stage-days", type=float, default=30.0)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
@@ -784,7 +833,25 @@ def main():
                 print(f"[resume] reuse {backbone} seed {seed}", flush=True)
                 continue
             torch.manual_seed(seed); np.random.seed(seed)
-            model = make_model(backbone, args.width).to(device)
+            well_count_zero_norm = float(
+                -stats["x_mean"][0, 9, 0, 0] / stats["x_std"][0, 9, 0, 0]
+            )
+            model = make_model(backbone, args.width,
+                               well_count_zero_norm=well_count_zero_norm).to(device)
+            if backbone == "ccs_gnn_wellhead":
+                if "well_rate_map" not in next(iter(train.values())):
+                    raise ValueError("ccs_gnn_wellhead is only defined for aggregate_well_map_v1 data")
+                if args.warm_start_dir:
+                    init_path = Path(args.warm_start_dir) / f"co2_ccs_gnn_s{seed}.pt"
+                    if not init_path.is_file():
+                        raise FileNotFoundError(f"missing warm-start checkpoint: {init_path}")
+                    init_blob = torch.load(init_path, map_location="cpu", weights_only=False)
+                    if init_blob.get("backbone") != "ccs_gnn":
+                        raise ValueError(f"expected ccs_gnn checkpoint, got {init_blob.get('backbone')}")
+                    if init_blob.get("well_input_mode") != "aggregate_well_map_v1":
+                        raise ValueError("warm-start checkpoint does not use aggregate_well_map_v1")
+                    model.base.load_state_dict(init_blob["state_dict"], strict=True)
+                    print(f"Warm-started well-head base from {init_path}", flush=True)
             params = sum(p.numel() for p in model.parameters())
             opt = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=1e-4)
             best, best_val_mse, best_epoch, stale, t0 = float("inf"), float("inf"), 0, 0, time.time()
