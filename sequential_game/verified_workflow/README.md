@@ -15,3 +15,7 @@ The notebook calls the solver only for the actions it checks. Outputs are `decis
 `CO2_PRESSURE_REFINEMENT_KAGGLE.ipynb` is the separate retrospective pressure benchmark. It additionally needs the saved tail-collection ZIP or notebook output. It compares 4, 8 and 16 fixed-mobility pressure steps and extrapolation using unchanged archived action labels. Current control decisions use the full solver's pressure and score. Using the pressure refinement for screening or ranking would be a separate comparison. Use independent solver verification for deviations and continuation values in equilibrium studies.
 
 The Python modules alongside the notebooks expose the decision rule and experiments for inspection. The notebook bundles their versions together with the matching trainer and solver. Local use of the modules requires the parent `sequential_game` directory on the Python import path.
+
+## Multi-operator matched retest
+
+Use CO2_MULTI_OPERATOR_WELL_GEOLOGY_RETEST_KAGGLE.ipynb on a T4 with the multiwell dataset and the baseline checkpoint output. It crosses 2/4/8 operators, one or two wells per operator up to eight wells, spread and clustered layouts, and matched geologies. Full-menu reference checks run from the same states as real Top-3 verification. The notebook reports solver calls, elapsed time, shortlist regret, pressure misses, and separate one-stage Nash agreement. The binary action menu keeps eight-operator enumeration to 256 profiles per state.
