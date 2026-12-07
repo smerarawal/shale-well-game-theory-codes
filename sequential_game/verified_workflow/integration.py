@@ -103,7 +103,7 @@ def read_geologies(tr,data,cohorts,count,excluded):
                 ("phi","kx_mD","kz_mD","dx_ft","dy_ft","dz_ft")}
 
 
-def run_case(geo,gid,cohort,n,layout,spec,tr,members,device,stages,k,pool,cap,damage,
+def run_case(geo,gid,cohort,n,layout,spec,tr,members,device,stages,k,pools,cap,damage,
              positive_rate,pipe_multiple,batch_size):
     solver,seconds,inputs,actions,_,rates,sites=make_case(geo,n,1,layout,spec,positive_rate,pipe_multiple)
     source=np.zeros((len(actions),*geo["phi"].shape))
@@ -126,23 +126,25 @@ def run_case(geo,gid,cohort,n,layout,spec,tr,members,device,stages,k,pool,cap,da
         neural=(dynamic["p_pa"]+delta).max(axis=(1,2))
         baseline_order=rank_pressure(neural,mass,cap,damage)
         neural_s=perf_counter()-tick
-        tick=perf_counter()
-        # Keep the shortlist pool bounded. Only change order within equal
-        # throughput and the same neural cap class, then let the solver verify.
-        # The full-menu strategy check below separately scores hybrid pressure.
-        enriched=np.asarray(baseline_order[:min(pool,len(actions))])
-        p4=frozen_bank(solver,geo,state,source[enriched],seconds,4)
-        p8=frozen_bank(solver,geo,state,source[enriched],seconds,8)
-        peak=(2*p8-p4).max(axis=(1,2))
-        hybrid=neural.copy()
-        hybrid[enriched]=peak
-        order=[]
-        for (above_cap,_),group in groupby(enriched.tolist(),
-                key=lambda j:(neural[j]>cap,round(float(mass[j]),8))):
-            tied=list(group)
-            order.extend(tied if above_cap else sorted(tied,key=lambda j:(hybrid[j],j)))
-        order+=baseline_order[len(enriched):]
-        hybrid_s=perf_counter()-tick
+        def rank_hybrid(pool):
+            start=perf_counter()
+            enriched=baseline_order[:min(pool,len(actions))]
+            p4=frozen_bank(solver,geo,state,source[enriched],seconds,4)
+            p8=frozen_bank(solver,geo,state,source[enriched],seconds,8)
+            hybrid=neural.copy()
+            hybrid[enriched]=(2*p8-p4).max(axis=(1,2))
+            order=[]
+            # Keep the original cap class and reorder equal-throughput actions.
+            for (above_cap,_),group in groupby(enriched,
+                    key=lambda j:(neural[j]>cap,round(float(mass[j]),8))):
+                tied=list(group)
+                order.extend(tied if above_cap else sorted(tied,key=lambda j:(hybrid[j],j)))
+            order+=baseline_order[len(enriched):]
+            return order,hybrid,set(enriched),perf_counter()-start
+
+        def pool_name(pool):
+            return "physics_tie_break_top_k" if len(pools)==1 else f"physics_pool_{pool:03d}"
+
         def verified(order,k_check):
             solved={}
             def transition(j):
@@ -157,25 +159,30 @@ def run_case(geo,gid,cohort,n,layout,spec,tr,members,device,stages,k,pool,cap,da
             start=perf_counter()
             decision=decide(order,k_check,cap,transition)
             return decision,solved,perf_counter()-start
-        if stage%2==0:
-            bd,bl,bt=verified(baseline_order,k)
-            hd,hl,ht=verified(order,k)
+        if stage%2:
             fd,fl,ft=verified(range(len(actions)),len(actions))
+        if not stage%2:
+            bd,bl,bt=verified(baseline_order,k)
+        hybrid_arms={}
+        for pool in (pools if not stage%2 else reversed(pools)):
+            order,hybrid,enriched,compute=rank_hybrid(pool)
+            hybrid_arms[pool]=(hybrid,enriched,compute,verified(order,k))
+        if stage%2:
+            bd,bl,bt=verified(baseline_order,k)
         else:
             fd,fl,ft=verified(range(len(actions)),len(actions))
-            hd,hl,ht=verified(order,k)
-            bd,bl,bt=verified(baseline_order,k)
         actual=np.asarray([fl[j][1].peak_pa for j in range(len(actions))])
         actual_mass=np.asarray([fl[j][2] for j in range(len(actions))])
         verified_mass=mass_by_op*np.divide(actual_mass,mass,out=np.zeros_like(mass),where=mass>0)[:,None]
         private=score_private(verified_mass,actual,cap,damage)
         truth=nash_sets(verified_mass,actual,cap,damage,n)
         common=dict(cohort=cohort,geology=gid,operators=n,layout=layout,stage=stage+1)
-        for name,dec,labels,verify_s,ranking in [
-            ("neural_top_k",bd,bl,bt,neural_s),("physics_tie_break_top_k",hd,hl,ht,neural_s+hybrid_s)]:
+        methods=[("neural_top_k",0,(bd,bl,bt),neural_s)]
+        methods.extend((pool_name(pool),pool,hybrid_arms[pool][3],neural_s+hybrid_arms[pool][2]) for pool in pools)
+        for name,pool,(dec,labels,verify_s),ranking in methods:
             j=dec.selected
             ref=fd.selected
-            states.append(dict(**common,method=name,chosen=j,oracle_action=ref,
+            states.append(dict(**common,method=name,pool=pool,chosen=j,oracle_action=ref,
                 oracle_feasible=ref is not None,chosen_feasible=j is not None,fallback=dec.fallback,
                 regret=fl[ref][1].score-labels[j][1].score if j is not None and ref is not None else None,
                 mass_kg=labels[j][2] if j is not None else None,
@@ -184,17 +191,21 @@ def run_case(geo,gid,cohort,n,layout,spec,tr,members,device,stages,k,pool,cap,da
                 solver_calls=len(dec.verified),full_solver_calls=len(fd.verified),
                 measured_seconds=ranking+verify_s,full_solver_seconds=ft,
                 actions_near_cap=int((abs(actual-cap)<=1e6).sum()),solver_breaches=int((actual>cap).sum())))
-        for name,est in (("neural",neural),("pool_hybrid",hybrid)):
+        estimates=[("neural",neural)]
+        estimates.extend(("pool_hybrid" if len(pools)==1 else pool_name(pool),hybrid_arms[pool][0]) for pool in pools)
+        for name,est in estimates:
             predicted=nash_sets(mass_by_op,est,cap,damage,n)
             for scoped,proposals,found in zip((False,True),predicted,truth):
                 strategic.append(dict(**common,model=name,cap_constrained=scoped,
                     oracle_equilibria=len(found),exact_set=proposals==found,
                     missed_equilibria=len(found-proposals),
                     **deviations(proposals,private,actual,cap,n,scoped)))
-        for j in range(len(actions)):
-            pressure.append(dict(**common,action=j,in_hybrid_pool=j in enriched,
-                solver_peak_mpa=actual[j]/1e6,neural_peak_mpa=neural[j]/1e6,
-                hybrid_or_neural_peak_mpa=hybrid[j]/1e6))
+        for pool in pools:
+            hybrid,enriched,_,_=hybrid_arms[pool]
+            for j in range(len(actions)):
+                pressure.append(dict(**common,pool=pool,action=j,in_hybrid_pool=j in enriched,
+                    solver_peak_mpa=actual[j]/1e6,neural_peak_mpa=neural[j]/1e6,
+                    hybrid_or_neural_peak_mpa=hybrid[j]/1e6))
         if bd.selected is None:
             break
         state=bl[bd.selected][0]
@@ -203,7 +214,9 @@ def run_case(geo,gid,cohort,n,layout,spec,tr,members,device,stages,k,pool,cap,da
 
 def run(data,out,config,tr,members,device,cohorts,n_ops,layouts,geologies_per_cohort,stages,k,pool,
         positive_rate=.5,pipe_multiple=2.,batch_size=32):
-    if any(n not in (2,4,8) for n in n_ops) or not 1<=k<=min(2**n for n in n_ops) or pool<k:
+    pools=(pool,) if isinstance(pool,int) else tuple(sorted(set(pool)))
+    if (not n_ops or any(n not in (2,4,8) for n in n_ops)
+            or not 1<=k<=min(2**n for n in n_ops) or not pools or any(p<k for p in pools)):
         raise ValueError("Invalid operator or shortlist configuration")
     if not 1<=stages<=6 or geologies_per_cohort<1 or not 0<positive_rate<=1 or pipe_multiple<=0:
         raise ValueError("Invalid case settings")
@@ -223,7 +236,7 @@ def run(data,out,config,tr,members,device,cohorts,n_ops,layouts,geologies_per_co
     pressure_rows=[]
     start=perf_counter()
     for (cohort,gid,geo),n,layout in product(samples,n_ops,layouts):
-        a,b,c=run_case(geo,gid,cohort,n,layout,spec,tr,members,device,stages,k,pool,5e6,1.,
+        a,b,c=run_case(geo,gid,cohort,n,layout,spec,tr,members,device,stages,k,pools,5e6,1.,
                        positive_rate,pipe_multiple,batch_size)
         decisions+=a
         deviations_rows+=b
@@ -233,7 +246,7 @@ def run(data,out,config,tr,members,device,cohorts,n_ops,layouts,geologies_per_co
         pd.DataFrame(pressure_rows).to_csv(out/"pressure_predictions.csv",index=False)
         print(f"{cohort} {gid} N={n} {layout} done at {(perf_counter()-start)/60:.1f} min",flush=True)
     f=pd.DataFrame(decisions)
-    totals=f.groupby(["method","operators"]).agg(states=("stage","size"),
+    totals=f.groupby(["method","pool","operators"]).agg(states=("stage","size"),
         cap_feasible=("chosen_feasible","sum"),fallbacks=("fallback","sum"),
         peak_mpa=("peak_mpa","mean"),mean_mass_kg=("mass_kg","mean"),mean_regret=("regret","mean"),
         calls=("solver_calls","sum"),seconds=("measured_seconds","sum"),
@@ -244,18 +257,28 @@ def run(data,out,config,tr,members,device,cohorts,n_ops,layouts,geologies_per_co
     totals.to_csv(out/"method_summary.csv",index=False)
     keys=["cohort","geology","operators","layout","stage"]
     baseline=f[f.method=="neural_top_k"].set_index(keys)
-    physics=f[f.method=="physics_tie_break_top_k"].set_index(keys)
-    comparisons=pd.DataFrame({
-        "cap_stress":baseline.actions_near_cap.gt(0),
-        "near_cap_actions":baseline.actions_near_cap,
-        "above_cap_actions":baseline.solver_breaches,
-        "both_feasible":baseline.chosen_feasible & physics.chosen_feasible,
-        "action_changed":baseline.chosen.fillna(-1).ne(physics.chosen.fillna(-1)),
-        "added_headroom_mpa":baseline.peak_mpa-physics.peak_mpa,
-        "change_in_mass_kg":physics.mass_kg-baseline.mass_kg,
-        "change_in_score_regret":physics.regret-baseline.regret,
-        "change_in_solver_calls":physics.solver_calls-baseline.solver_calls,
-        "change_in_seconds":physics.measured_seconds-baseline.measured_seconds,
-    })
-    comparisons.to_csv(out/"matched_deltas.csv")
+    reference=f[f.pool==pools[0]].set_index(keys)
+    comparisons=[]
+    for pool,arm in f[f.pool>0].groupby("pool"):
+        physics=arm.set_index(keys)
+        paired=pd.DataFrame({
+            "cap_stress":baseline.actions_near_cap.gt(0),
+            "near_cap_actions":baseline.actions_near_cap,
+            "above_cap_actions":baseline.solver_breaches,
+            "both_feasible":baseline.chosen_feasible & physics.chosen_feasible,
+            "action_changed":baseline.chosen.fillna(-1).ne(physics.chosen.fillna(-1)),
+            "added_headroom_mpa":baseline.peak_mpa-physics.peak_mpa,
+            "change_in_mass_kg":physics.mass_kg-baseline.mass_kg,
+            "change_in_score_regret":physics.regret-baseline.regret,
+            "change_in_solver_calls":physics.solver_calls-baseline.solver_calls,
+            "change_in_seconds":physics.measured_seconds-baseline.measured_seconds,
+            "added_headroom_vs_smallest_pool_mpa":reference.peak_mpa-physics.peak_mpa,
+            "regret_change_vs_smallest_pool":physics.regret-reference.regret,
+            "mass_change_vs_smallest_pool_kg":physics.mass_kg-reference.mass_kg,
+            "extra_seconds_vs_smallest_pool":physics.measured_seconds-reference.measured_seconds,
+            "remaining_gap_to_oracle_mpa":(physics.peak_mpa-physics.oracle_peak_mpa).where(
+                physics.regret.abs().le(1e-8)),
+        })
+        comparisons.append(paired.assign(pool=pool))
+    pd.concat(comparisons).to_csv(out/"matched_deltas.csv")
     return totals

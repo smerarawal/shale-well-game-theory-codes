@@ -27,3 +27,7 @@ Run `CO2_PRESSURE_GAME_INTEGRATION_KAGGLE.ipynb` with `co2_multiwell_v1`, the th
 The physics correction reorders equal-throughput actions in the first 12 neural candidates. Both Top 3 methods require multiphase verification. The full menu provides the feasible-score and one-stage pure Nash reference. The same solver-verified neural trajectory provides stage starts for both methods. Outputs include paired pressure headroom, regret, measured latency, and complete binary unilateral-deviation checks from proposed equilibria. The setup does not evaluate separate multi-stage policies.
 
 From the analysis workspace, `weekly_figures.py PATH_TO_DOWNLOADS` rebuilds the vector figure pack using the saved research archives in Downloads and the consolidated game archives in `output`. It requires pandas and ReportLab.
+
+### Wider physics candidate pools
+
+`CO2_PRESSURE_POOL_SWEEP_KAGGLE.ipynb` repeats the 12 eight-operator states from the original integration run. It compares neural Top 3 with physics tie-break pools of 12, 32, 64 and 256, using one full-menu reference per state. It reports changes relative to the 12-candidate arm and writes `co2_pressure_pool_sweep.zip`. Use the same dataset and baseline checkpoint inputs.
