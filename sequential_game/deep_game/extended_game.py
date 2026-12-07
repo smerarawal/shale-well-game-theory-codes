@@ -187,11 +187,9 @@ def run_suite(archive,out,starts=24,rounds=20,iterations=300,run_lp=False):
             ledger[-1]["ce"]=correlation_lp(u,w)
             ledger[-1]["cce"]=correlation_lp(u,w,coarse=True)
             if u.shape[-1]==2:
-                from dynamic import stage_equilibria
-                found,_=stage_equilibria(u,TOL,include_mixed=True)
-                ledger[-1]["mixed_representatives"]=[dict(player_0=a,player_1=b,
-                    welfare=float((np.outer(a,b)*w).sum()))
-                    for a,b in found if (a>TOL).sum()>1 or (b>TOL).sum()>1]
+                from mixed_support import mixed_representatives
+                ledger[-1]["mixed_method"]="positive_support_vertices_v1"
+                ledger[-1]["mixed_representatives"]=mixed_representatives(u,w,TOL)
         if (index+1)%50==0:
             print(f"Extended equilibrium cases {index+1}/{len(cases)}",flush=True)
     dump(out/"extended_equilibrium_details.json",ledger)
