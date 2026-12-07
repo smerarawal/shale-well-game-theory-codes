@@ -19,3 +19,11 @@ The Python modules alongside the notebooks expose the decision rule and experime
 ## Multi-operator matched retest
 
 Use CO2_MULTI_OPERATOR_WELL_GEOLOGY_RETEST_KAGGLE.ipynb on a T4 with the multiwell dataset and the baseline checkpoint output. It crosses 2/4/8 operators, one or two wells per operator up to eight wells, spread and clustered layouts, and matched geologies. Full-menu reference checks run from the same states as real Top-3 verification. The notebook reports solver calls, elapsed time, shortlist regret, pressure misses, and separate one-stage Nash agreement. The binary action menu keeps eight-operator enumeration to 256 profiles per state.
+
+### Pressure tie-break and game verification
+
+Run `CO2_PRESSURE_GAME_INTEGRATION_KAGGLE.ipynb` with `co2_multiwell_v1`, the three full-unroll-six baseline checkpoints, and one Kaggle GPU. The notebook embeds its code and needs no network and no training. The default run pairs up to 24 states from three pressure-enriched geologies, two layouts, and 4/8 operators.
+
+The physics correction reorders equal-throughput actions in the first 12 neural candidates. Both Top 3 methods require multiphase verification. The full menu provides the feasible-score and one-stage pure Nash reference. The same solver-verified neural trajectory provides stage starts for both methods. Outputs include paired pressure headroom, regret, measured latency, and complete binary unilateral-deviation checks from proposed equilibria. The setup does not evaluate separate multi-stage policies.
+
+From the analysis workspace, `weekly_figures.py PATH_TO_DOWNLOADS` rebuilds the vector figure pack using the saved research archives in Downloads and the consolidated game archives in `output`. It requires pandas and ReportLab.
