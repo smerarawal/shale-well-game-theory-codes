@@ -236,7 +236,11 @@ def run(data,out,config,tr,members,device,cohorts,n_ops,layouts,geologies_per_co
     totals=f.groupby(["method","operators"]).agg(states=("stage","size"),
         cap_feasible=("chosen_feasible","sum"),fallbacks=("fallback","sum"),
         peak_mpa=("peak_mpa","mean"),mean_mass_kg=("mass_kg","mean"),mean_regret=("regret","mean"),
-        calls=("solver_calls","sum"),seconds=("measured_seconds","sum")).reset_index()
+        calls=("solver_calls","sum"),seconds=("measured_seconds","sum"),
+        full_menu_calls=("full_solver_calls","sum"),
+        full_menu_seconds=("full_solver_seconds","sum")).reset_index()
+    totals["speedup_vs_full_menu"]=totals.full_menu_seconds/totals.seconds
+    totals["seconds_saved_vs_full_menu"]=totals.full_menu_seconds-totals.seconds
     totals.to_csv(out/"method_summary.csv",index=False)
     keys=["cohort","geology","operators","layout","stage"]
     baseline=f[f.method=="neural_top_k"].set_index(keys)
