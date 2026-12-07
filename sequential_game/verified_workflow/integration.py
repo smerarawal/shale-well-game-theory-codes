@@ -213,7 +213,7 @@ def run_case(geo,gid,cohort,n,layout,spec,tr,members,device,stages,k,pools,cap,d
 
 
 def run(data,out,config,tr,members,device,cohorts,n_ops,layouts,geologies_per_cohort,stages,k,pool,
-        positive_rate=.5,pipe_multiple=2.,batch_size=32):
+        positive_rate=.5,pipe_multiple=2.,batch_size=32,excluded_geologies=()):
     pools=(pool,) if isinstance(pool,int) else tuple(sorted(set(pool)))
     if (not n_ops or any(n not in (2,4,8) for n in n_ops)
             or not 1<=k<=min(2**n for n in n_ops) or not pools or any(p<k for p in pools)):
@@ -224,6 +224,7 @@ def run(data,out,config,tr,members,device,cohorts,n_ops,layouts,geologies_per_co
     spec=settings(config)
     exclude={41033,41050,141047,241001,241032,241041,241042,241049,2041007,2141000,
              2141027,2141036,2141045,2141058}
+    exclude.update(excluded_geologies)
     samples=list(read_geologies(tr,data,cohorts,geologies_per_cohort,exclude))
     (out/"scenario.json").write_text(json.dumps(dict(
         selected=[(c,g) for c,g,_ in samples],excluded=sorted(exclude),selection="high archived pressure within retrospective test split",
