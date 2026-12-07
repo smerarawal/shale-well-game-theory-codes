@@ -20,9 +20,9 @@ class FiniteGame:
         return rewards, metadata
 
 
-def stage_equilibria(u, atol):
+def stage_equilibria(u, atol, include_mixed=False):
     pure, _, _ = equilibria(u, atol)
-    if pure:
+    if pure and not include_mixed:
         identity = np.eye(u.shape[0])
         return [(identity[i], identity[j]) for i, j in pure], "all_pure"
     from scipy.optimize import linprog
@@ -46,8 +46,11 @@ def stage_equilibria(u, atol):
                     for s in itertools.combinations(range(u.shape[0]),k)]
     col_supports = [s for k in range(1,u.shape[1]+1)
                     for s in itertools.combinations(range(u.shape[1]),k)]
-    candidates = []
+    identity = np.eye(u.shape[0])
+    candidates = [(identity[i], identity[j]) for i,j in pure]
     for rows, cols in itertools.product(row_supports, col_supports):
+        if len(rows)==len(cols)==1:
+            continue
         y = opponent_distribution(u[...,0],rows,cols)
         x = opponent_distribution(u[...,1].T,cols,rows)
         if x is None or y is None:
@@ -58,7 +61,7 @@ def stage_equilibria(u, atol):
                 candidates.append((x, y))
     if not candidates:
         raise RuntimeError("No validated equilibrium found at a continuation node")
-    return candidates, "mixed_found"
+    return candidates, "pure_and_mixed_support_representatives" if include_mixed else "mixed_found"
 
 
 def solve(game, root, selection, tol, lookahead=None):
