@@ -25,6 +25,11 @@ def stage_equilibria(u, atol, include_mixed=False):
     if pure and not include_mixed:
         identity = np.eye(u.shape[0])
         return [(identity[i], identity[j]) for i, j in pure], "all_pure"
+    if not pure and max(u.shape[:2])<=3 and not include_mixed:
+        from mixed_support import mixed_representatives
+        found=mixed_representatives(u,np.zeros(u.shape[:2]),atol)
+        if found:
+            return [(np.asarray(x["player_0"]),np.asarray(x["player_1"])) for x in found], "mixed_found"
     from scipy.optimize import linprog
 
     def opponent_distribution(matrix, active, support):

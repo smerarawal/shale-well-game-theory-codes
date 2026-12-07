@@ -8,3 +8,7 @@ Run CO2_DEEP_GAME_EXPERIMENTS_KAGGLE.ipynb on CPU with the saved original 259-ca
 - The notebook writes a policy summary and detailed results per geology and dispatch rule. Independent game and placement experiments can build on this package in later steps.
 
 For local module imports, add the parent sequential_game directory and this directory to Python's import path. The notebook embeds the exact source copies it uses.
+
+## Pressure-binding fixed-site comparison
+
+CO2_PRESSURE_BINDING_GAME_KAGGLE.ipynb reads the saved tail-collection archive for two fixed stress layouts and the corresponding rock maps. It runs exact three-stage two-operator equilibria with and without marginal pressure transfers, and the capped centralized welfare optimum. It writes scenario settings, the stage-one menu, exact deviation audits and a compact policy table. It requires only the tail collection archive, on CPU. The rates, pressure threshold, and charges are exploratory; the coordinator's deviation audit permits changes that can breach the cap.

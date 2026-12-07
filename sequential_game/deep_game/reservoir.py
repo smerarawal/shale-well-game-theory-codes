@@ -37,10 +37,17 @@ def geology_fields(geo):
     return {k:geo[k] for k in ("kx_mD","kz_mD","phi")}
 
 
-def reservoir_reference(geo, settings, horizon, fractions=(0.,.5,1.), accrue_credit=False):
+def reservoir_reference(geo, settings, horizon, fractions=(0.,.5,1.), accrue_credit=False,
+                        fixed_sites=None):
     env, candidates = make_game(geo, 2, **settings)
     env.config = replace(env.config, horizon=horizon, discount_factor=.95)
     sites = [x[0] for x in candidates]
+    if fixed_sites is not None:
+        sites = tuple(tuple(site) for site in fixed_sites)
+        if len(sites)!=2 or len(set(sites))!=2:
+            raise ValueError("Provide two distinct fixed injector sites")
+        env.placement_rules = replace(env.placement_rules,
+                                      candidate_cells_by_operator=tuple(frozenset([s]) for s in sites))
     root = ()
     states = {root: env.initial_state(geo["phi"].shape)}
     def transition(history, p):
