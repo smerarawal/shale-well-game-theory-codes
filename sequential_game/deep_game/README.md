@@ -12,3 +12,7 @@ For local module imports, add the parent sequential_game directory and this dire
 ## Pressure-binding fixed-site comparison
 
 CO2_PRESSURE_BINDING_GAME_KAGGLE.ipynb reads the saved tail-collection archive for two fixed stress layouts and the corresponding rock maps. It runs exact three-stage two-operator equilibria with and without marginal pressure transfers, and the capped centralized welfare optimum. It writes scenario settings, the stage-one menu, exact deviation audits and a compact policy table. It requires only the tail collection archive, on CPU. The rates, pressure threshold, and charges are exploratory; the coordinator's deviation audit permits changes that can breach the cap.
+
+## Paired placement and control
+
+CO2_PAIRED_WELL_PLACEMENT_KAGGLE.ipynb is a CPU run using only the tail collection ZIP or its completed notebook output. It compares four site and rate menus on the same two pressure-binding geologies and writes solver profiles, capped welfare and mass, cap-feasible Nash outcomes, and the placement/control interaction. RUN_TWO_STAGE optionally checks whether the stage-one selected placement keeps its advantage over two stages with optimized rates.
