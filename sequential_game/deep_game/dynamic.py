@@ -31,15 +31,22 @@ def stage_equilibria(u, atol, include_mixed=False):
         # Equal payoffs for own support and no higher outside payoff.
         differences = matrix[:, support] - matrix[active[0], support]
         outside = sorted(set(range(len(matrix))) - set(active))
-        solved = linprog(np.zeros(len(support)), A_ub=differences[outside] if outside else None,
-                         b_ub=np.zeros(len(outside)) if outside else None,
-                         A_eq=np.vstack([np.ones(len(support)), differences[list(active)]]),
-                         b_eq=[1.] + [0.]*len(active), bounds=(min(1e-9, atol/10), 1),
-                         method="highs")
-        if not solved.success:
+        # Maximize the smallest probability in the declared support. A zero
+        # objective can return a near-pure endpoint in a degenerate game.
+        size = len(support)
+        scaled = differences / max(1.,float(np.max(np.abs(differences))))
+        upper = np.column_stack((scaled[outside],np.zeros(len(outside))))
+        positive = np.column_stack((-np.eye(size),np.ones(size)))
+        equality = np.vstack([np.r_[np.ones(size),0.],
+                              np.column_stack((scaled[list(active)],np.zeros(len(active))))])
+        solved = linprog(np.r_[np.zeros(size),-1.], A_ub=np.vstack((upper,positive)),
+                         b_ub=np.zeros(len(outside)+size), A_eq=equality,
+                         b_eq=[1.] + [0.]*len(active), bounds=(0.,1.), method="highs",
+                         options={"primal_feasibility_tolerance":1e-9})
+        if not solved.success or solved.x[-1]<=atol:
             return None
         distribution = np.zeros(matrix.shape[1])
-        distribution[list(support)] = solved.x
+        distribution[list(support)] = solved.x[:-1]
         return distribution
 
     row_supports = [s for k in range(1,u.shape[0]+1)
