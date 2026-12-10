@@ -97,12 +97,52 @@ three-dimensional `[z,y,x]` shape:
 - optional `p_init_pa`: finite initial pressure field in Pa with the same
   `[z,y,x]` shape. Without it, the runner initializes a hydrostatic brine
   profile with zero gauge pressure at the shallow top-cell datum.
+- optional `wells_zyx_rate_m3_s`: numeric `(n_wells,4)` array with zero-based
+  `(z,y,x,rate_m3_s)` entries. This supports per-geology well layouts.
 
 The file must be a genuine 3D geological model. Do not extrude the current 2D
 x-z dataset. Record the source model, units, grid orientation, active-cell
 handling, and any upscaling used to produce this NPZ. The current driver expects
 a regular Cartesian grid and does not handle corner-point geometry, inactive
 cells, faults, transmissibility multipliers, or completion/well-index data.
+
+## 3a. Organize true 3D inputs for all five cohorts
+
+Put one or more independent 3D realizations under each cohort folder. A single
+file per folder is enough to check that the pipeline runs; it is not enough to
+estimate a cohort distribution.
+
+```text
+/kaggle/input/co2-3d-cohorts/
+  friendly/realization_001.npz
+  intermediate/realization_001.npz
+  challenging/realization_001.npz
+  tarbert/realization_001.npz
+  upper_ness/realization_001.npz
+```
+
+## 3b. Run the five-cohort 3D sweep
+
+```python
+subprocess.run([
+    sys.executable, str(CODE / 'run_co2_xyz_cohort_sweep.py'),
+    '--input-root', '/kaggle/input/co2-3d-cohorts',
+    '--output-dir', '/kaggle/working/co2_3d_all_cohorts',
+    '--stages', '6', '--days-per-stage', '30',
+], check=True)
+
+zip_path = shutil.make_archive(
+    '/kaggle/working/co2_3d_all_cohorts_results',
+    'zip', root_dir='/kaggle/working/co2_3d_all_cohorts'
+)
+display(FileLink(zip_path))
+```
+
+The driver requires at least one genuine 3D NPZ in each of Friendly,
+Intermediate, Challenging, Tarbert, and Upper Ness. Wells can be stored per NPZ
+or supplied identically with repeated `--well z,y,x,rate_m3_s` options. For a
+cohort comparison, keep the operating schedule comparable and record any
+grid/upscaling differences.
 
 ## 4. Run both synthetic and real cases
 

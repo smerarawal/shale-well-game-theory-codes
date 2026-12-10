@@ -23,6 +23,10 @@ validate a 3D model or establish game-payoff accuracy.
   a 2D x-z dataset. Do not extrude that slice and call it a 3D geology.
 - Do not generate surrogate training labels from this port until its equations
   and numerical behavior have been reviewed and it passes the checks below.
+- `run_co2_xyz_cohort_sweep.py` now supports a matched sweep over the five
+  project labels (Friendly, Intermediate, Challenging, Tarbert, Upper Ness),
+  with multiple independent 3D NPZ realizations per cohort and cohort plots.
+  The required five-cohort 3D input bundle has not been supplied yet.
 - It is a closed-boundary, constant-density/viscosity experimental model. It
   does not yet model capillary pressure, pressure-dependent properties,
   geomechanics, well indices/completions, or calibrated field physics. Its
