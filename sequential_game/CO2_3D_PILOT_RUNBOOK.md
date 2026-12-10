@@ -52,6 +52,40 @@ small block before increasing the dimensions. The solver uses SciPy sparse
 linear algebra when SciPy is available. This is a numerical smoke run, not
 proof of physical correctness.
 
+## 2a. Run the comprehensive numerical verification and figures
+
+This is the recommended next run after pulling the latest branch. It runs
+hydrostatic stability, one-cell-y parity against the existing x-z solver,
+buoyant-rise and zero-gravity controls, a one-day/half-day timestep sensitivity
+comparison, and six-stage rollouts in homogeneous, layered, and channelized
+synthetic blocks. It writes check tables and figures into one folder.
+
+```python
+from IPython.display import FileLink, display
+import shutil
+
+subprocess.run([
+    sys.executable, str(CODE / 'run_co2_xyz_verification.py'),
+    '--output-dir', '/kaggle/working/co2_3d_verification',
+    '--shape', '12', '16', '16',
+    '--stages', '6', '--days-per-stage', '30',
+    '--seed', '241001',
+], check=True)
+
+zip_path = shutil.make_archive(
+    '/kaggle/working/co2_3d_verification_results',
+    'zip', root_dir='/kaggle/working/co2_3d_verification'
+)
+display(FileLink(zip_path))
+```
+
+Read `verification_summary.json` first, then inspect `verification_checks.csv`,
+`stage_metrics.csv`, `synthetic_stage_metrics.png`,
+`synthetic_final_xz_slices.png`, and `buoyancy_centroid.png`. The one-cell-y
+comparison checks the 3D solver against the 2D x-z solver under matching
+assumptions. Timestep sensitivity is reported as a number, not judged by a
+universal threshold. Passing these small checks is not field validation.
+
 ## 3. Prepare a real 3D geology NPZ
 
 Attach a static-model export that contains four numeric arrays with the same

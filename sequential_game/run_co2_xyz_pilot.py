@@ -36,12 +36,13 @@ def _synthetic_geology(kind, shape, seed):
     """Return explicit, reproducible synthetic [z,y,x] rock property fields."""
     nz, ny, nx = shape
     rng = np.random.default_rng(seed)
-    phi = np.clip(0.20 + 0.015 * rng.standard_normal(shape), 0.12, 0.28)
     if kind == "homogeneous":
+        phi = np.full(shape, 0.20)
         kx = np.full(shape, 500.0)
         ky = np.full(shape, 250.0)
         kz = np.full(shape, 50.0)
     elif kind == "layered":
+        phi = np.clip(0.20 + 0.015 * rng.standard_normal(shape), 0.12, 0.28)
         layer = (np.arange(nz)[:, None, None] // max(1, nz // 4)) % 2
         multiplier = np.where(layer == 0, 1.0, 0.05)
         multiplier = np.broadcast_to(multiplier, shape)
@@ -49,6 +50,7 @@ def _synthetic_geology(kind, shape, seed):
         ky = 250.0 * multiplier
         kz = 50.0 * multiplier
     elif kind == "channelized":
+        phi = np.clip(0.20 + 0.015 * rng.standard_normal(shape), 0.12, 0.28)
         # Two connected, laterally meandering high-K paths in each depth layer.
         kx = np.full(shape, 20.0)
         ky = np.full(shape, 10.0)
@@ -124,9 +126,9 @@ def _plot_case(out_dir, state, phi):
     im2 = ax[2].imshow(np.sum(phi * state["sg_mobile"], axis=1), origin="upper", cmap="viridis")
     ax[2].set_title("Mobile gas, summed across y")
     fig.colorbar(im2, ax=ax[2], shrink=0.75)
-    for a in ax:
+    for i, a in enumerate(ax):
         a.set_xlabel("x cell")
-        a.set_ylabel("y cell" if a is ax[2] else "y cell")
+        a.set_ylabel("z cell" if i == 2 else "y cell")
     fig.savefig(out_dir / "final_state_slices.png", dpi=160)
     plt.close(fig)
 

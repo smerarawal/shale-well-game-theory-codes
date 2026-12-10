@@ -71,8 +71,8 @@ class CO2XYZConfig:
 def initial_state(shape_zyx, gas_seed=None, dissolved_kg_m3=0.0):
     """Create a brine-filled state on an (nz,ny,nx) grid."""
     shape = tuple(int(v) for v in shape_zyx)
-    if len(shape) != 3 or any(v < 2 for v in shape):
-        raise ValueError("shape must be (nz,ny,nx) with every dimension >=2")
+    if len(shape) != 3 or shape[0] < 2 or shape[1] < 1 or shape[2] < 2:
+        raise ValueError("shape must be (nz,ny,nx), with nz,nx >=2 and ny >=1")
     sg = (np.zeros(shape, dtype=np.float64) if gas_seed is None
           else np.asarray(gas_seed, dtype=np.float64).copy())
     if sg.shape != shape or np.any(~np.isfinite(sg)) or np.any(sg < 0) or np.any(sg >= 1):
