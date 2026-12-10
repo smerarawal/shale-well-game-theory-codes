@@ -89,6 +89,23 @@ def initial_state(shape_zyx, gas_seed=None, dissolved_kg_m3=0.0):
             "injected_co2_kg": 0.0}
 
 
+def hydrostatic_pressure_field(shape_zyx, config=CO2XYZConfig(), datum_pressure_pa=0.0):
+    """Brine hydrostatic pressure at cell centers, referenced at shallow z=0.
+
+    ``datum_pressure_pa`` is the gauge pressure at the top cell center. It is
+    not an absolute reservoir pressure unless the caller supplies a calibrated
+    absolute datum.
+    """
+    shape = tuple(int(v) for v in shape_zyx)
+    if len(shape) != 3 or shape[0] < 2 or shape[1] < 1 or shape[2] < 2:
+        raise ValueError("shape must be (nz,ny,nx), with nz,nx >=2 and ny >=1")
+    if not np.isfinite(datum_pressure_pa):
+        raise ValueError("datum_pressure_pa must be finite")
+    depth_m = np.arange(shape[0], dtype=np.float64) * config.dz_ft * FT_TO_M
+    pz = float(datum_pressure_pa) + config.rho_brine_kg_m3 * config.gravity_m_s2 * depth_m
+    return np.broadcast_to(pz[:, None, None], shape).copy()
+
+
 def _harmonic(a, b):
     return 2.0 * a * b / np.maximum(a + b, 1e-300)
 

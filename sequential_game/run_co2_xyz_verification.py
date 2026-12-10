@@ -13,7 +13,8 @@ from pathlib import Path
 
 import numpy as np
 
-from co2_xyz_solver import CO2XYZConfig, CO2XYZSolver, initial_state
+from co2_xyz_solver import (CO2XYZConfig, CO2XYZSolver,
+                            hydrostatic_pressure_field, initial_state)
 from co2_xz_solver import CO2XZConfig, CO2XZSolver, initial_state as initial_state_xz
 from run_co2_xyz_pilot import _default_wells, _synthetic_geology
 
@@ -41,8 +42,7 @@ def _hydrostatic_check(out_dir):
     kx = np.full(shape, 500.0); ky = np.full(shape, 250.0)
     kz = np.full(shape, 50.0); phi = np.full(shape, 0.20)
     state = initial_state(shape)
-    z = np.arange(shape[0])[:, None, None]
-    state["p_pa"][:] = cfg.rho_brine_kg_m3 * cfg.gravity_m_s2 * solver.dz * z
+    state["p_pa"][:] = hydrostatic_pressure_field(shape, cfg)
     before = state["p_pa"].copy()
     state, diag, _ = solver.advance(kx, ky, kz, phi, state, [], 3 * 86400.0)
     drift = float(np.max(np.abs(state["p_pa"] - before)))
@@ -64,6 +64,9 @@ def _parity_check(out_dir):
     kx3, kz3, phi3 = kx2[:, None, :], kz2[:, None, :], phi2[:, None, :]
     ky3 = np.full_like(kx3, 250.0)
     s2, s3 = initial_state_xz((nz, nx)), initial_state((nz, 1, nx))
+    p0 = hydrostatic_pressure_field((nz, 1, nx), cfg3)
+    s2["p_pa"] = p0[:, 0, :].copy()
+    s3["p_pa"] = p0.copy()
     wells2 = [(nz // 2, nx // 3, 2e-7), (nz // 2, 2 * nx // 3, 2e-7)]
     wells3 = [(z, 0, x, q) for z, x, q in wells2]
     duration = 4 * 86400.0
@@ -84,6 +87,7 @@ def _buoyancy_check(out_dir):
     kz = np.full(shape, 2000.0); phi = np.full(shape, 0.20)
     seed = np.zeros(shape); seed[7, 2, 5] = 0.20
     base = initial_state(shape, gas_seed=seed)
+    base["p_pa"] = hydrostatic_pressure_field(shape, cfg)
     # Use the module helper to preserve the depth convention (z=0 is shallow).
     from co2_xyz_solver import gas_vertical_centroid_m
     initial_centroid = gas_vertical_centroid_m(base, phi, cfg.dz_ft)
@@ -97,7 +101,10 @@ def _buoyancy_check(out_dir):
         snapshots_out.append(gas_vertical_centroid_m(snap, phi, cfg.dz_ft))
         times_days.append(snap["time_s"] / 86400.0)
     final_centroid = gas_vertical_centroid_m(sg, phi, cfg.dz_ft)
-    control, _, _ = solver.advance(kx, ky, kz, phi, base, [], duration, gravity_sign=0)
+    zero_gravity_state = {k: (v.copy() if isinstance(v, np.ndarray) else v)
+                          for k, v in base.items()}
+    zero_gravity_state["p_pa"].fill(0.0)
+    control, _, _ = solver.advance(kx, ky, kz, phi, zero_gravity_state, [], duration, gravity_sign=0)
     control_centroid = gas_vertical_centroid_m(control, phi, cfg.dz_ft)
     delta = final_centroid - initial_centroid
     control_delta = control_centroid - initial_centroid
@@ -118,8 +125,10 @@ def _time_step_check():
     wells = [(4, 1, 2, 2e-7), (4, 2, 5, 2e-7)]
     states = []
     for max_dt in (86400.0, 43200.0):
-        solver = CO2XYZSolver(CO2XYZConfig(max_dt_s=max_dt))
+        cfg = CO2XYZConfig(max_dt_s=max_dt)
+        solver = CO2XYZSolver(cfg)
         s = initial_state(shape)
+        s["p_pa"] = hydrostatic_pressure_field(shape, cfg)
         s, d, _ = solver.advance(fields["kx_mD"], fields["ky_mD"], fields["kz_mD"],
                                  fields["phi"], s, wells, 5 * 86400.0)
         states.append((s, d))
@@ -132,21 +141,22 @@ def _time_step_check():
             "status_note": "reported for review; no universal tolerance imposed"}
 
 
-def _make_figures(out_dir, stage_rows, final_states, phi_fields, buoyancy):
+def _make_figures(out_dir, stage_rows, final_states, initial_pressures):
     import matplotlib.pyplot as plt
 
     names = list(final_states)
-    pmin = min(float(np.min(final_states[n]["p_pa"])) for n in names) / 1e6
-    pmax = max(float(np.max(final_states[n]["p_pa"])) for n in names) / 1e6
+    pressure_excess = {n: final_states[n]["p_pa"] - initial_pressures[n] for n in names}
+    pmin = min(float(np.min(pressure_excess[n])) for n in names) / 1e6
+    pmax = max(float(np.max(pressure_excess[n])) for n in names) / 1e6
     sgmax = max(float(np.max(final_states[n]["sg_mobile"])) for n in names)
     fig, axes = plt.subplots(1, 3, figsize=(13, 4), constrained_layout=True)
     for name in names:
         rows = [r for r in stage_rows if r["geology"] == name]
-        axes[0].plot([r["elapsed_days"] for r in rows], [r["pmax_MPa"] for r in rows], marker="o", label=name)
+        axes[0].plot([r["elapsed_days"] for r in rows], [r["max_overpressure_MPa"] for r in rows], marker="o", label=name)
         axes[1].plot([r["elapsed_days"] for r in rows], [100*r["plume_fraction_sg_ge_0p01"] for r in rows], marker="o", label=name)
         axes[2].semilogy([r["elapsed_days"] for r in rows],
                          [max(r["relative_mass_residual"] , 1e-18) for r in rows], marker="o", label=name)
-    axes[0].set(title="Stage-end maximum pressure", xlabel="Elapsed days", ylabel="MPa")
+    axes[0].set(title="Stage-end maximum overpressure", xlabel="Elapsed days", ylabel="MPa above hydrostatic start")
     axes[1].set(title="Cells above mobile Sg = 0.01", xlabel="Elapsed days", ylabel="Percent of grid")
     axes[2].set(title="Mass residual / stage injection", xlabel="Elapsed days", ylabel="Relative residual")
     for ax in axes:
@@ -157,14 +167,15 @@ def _make_figures(out_dir, stage_rows, final_states, phi_fields, buoyancy):
     fig, axes = plt.subplots(2, len(names), figsize=(5 * len(names), 7), constrained_layout=True)
     for j, name in enumerate(names):
         state = final_states[name]
-        midy = state["p_pa"].shape[1] // 2
-        im = axes[0, j].imshow(state["p_pa"][:, midy, :] / 1e6, origin="upper", cmap="magma",
+        overpressure_xz = np.max(pressure_excess[name], axis=1) / 1e6
+        im = axes[0, j].imshow(overpressure_xz, origin="upper", cmap="magma",
                                vmin=pmin, vmax=pmax)
-        axes[0, j].set_title(f"{name}: pressure, middle y (MPa)")
+        axes[0, j].set_title(f"{name}: max overpressure across y (MPa)")
         fig.colorbar(im, ax=axes[0, j], shrink=.75)
-        im = axes[1, j].imshow(state["sg_mobile"][:, midy, :], origin="upper", cmap="viridis",
+        gas_xz = np.max(state["sg_mobile"], axis=1)
+        im = axes[1, j].imshow(gas_xz, origin="upper", cmap="viridis",
                                vmin=0, vmax=sgmax)
-        axes[1, j].set_title(f"{name}: mobile gas, middle y")
+        axes[1, j].set_title(f"{name}: maximum mobile gas across y")
         fig.colorbar(im, ax=axes[1, j], shrink=.75)
     for ax in axes.ravel():
         ax.set_xlabel("x cell"); ax.set_ylabel("z cell (shallow at top)")
@@ -194,12 +205,14 @@ def main():
 
     checks = [_hydrostatic_check(args.output_dir), _parity_check(args.output_dir),
               _buoyancy_check(args.output_dir), _time_step_check()]
-    stage_rows, final_states, phi_fields = [], {}, {}
+    stage_rows, final_states, initial_pressures = [], {}, {}
     for i, kind in enumerate(("homogeneous", "layered", "channelized")):
         fields = _synthetic_geology(kind, tuple(args.shape), args.seed + i)
         wells = _default_wells(tuple(args.shape), 4e-7)
         solver = CO2XYZSolver(CO2XYZConfig())
         state = initial_state(tuple(args.shape))
+        pressure_initial = hydrostatic_pressure_field(tuple(args.shape), solver.cfg)
+        state["p_pa"] = pressure_initial.copy()
         start_mass = solver.component_masses(state, fields["phi"])["total_co2_kg"]
         for stage in range(args.stages):
             state, diag, _ = solver.advance(
@@ -217,6 +230,7 @@ def main():
             stage_rows.append({"geology": kind, "stage": stage + 1,
                 "elapsed_days": (stage + 1) * args.days_per_stage,
                 "pmax_MPa": diag["pmax_pa"] / 1e6,
+                "max_overpressure_MPa": float(np.max(state["p_pa"] - pressure_initial)) / 1e6,
                 "pmax_stage_increase_MPa": diag["pmax_increase_pa"] / 1e6,
                 "max_sg_mobile": diag["max_sg_mobile"], "max_sg_trapped": diag["max_sg_trapped"],
                 "plume_fraction_sg_ge_0p01": diag["plume_cell_fraction_sg_ge_0p01"],
@@ -234,17 +248,19 @@ def main():
                              and all(r["finite_and_saturation_bounds_pass"] for r in stage_rows if r["geology"] == kind),
                              total_relative_mass_error=rel_total,
                              final_min_brine_saturation=float(np.min(1-state["sg_mobile"]-state["sg_trapped"]))))
-        final_states[kind], phi_fields[kind] = state, fields["phi"]
-        np.savez_compressed(args.output_dir / f"final_{kind}.npz", **state)
+        final_states[kind], initial_pressures[kind] = state, pressure_initial
+        np.savez_compressed(args.output_dir / f"final_{kind}.npz", **state,
+                            p_init_pa=pressure_initial, phi=fields["phi"])
         print(f"{kind}: completed {args.stages} stages; final pmax={stage_rows[-1]['pmax_MPa']:.4f} MPa")
 
     _write_csv(args.output_dir / "stage_metrics.csv", stage_rows)
     _write_csv(args.output_dir / "verification_checks.csv", checks)
-    _make_figures(args.output_dir, stage_rows, final_states, phi_fields, checks[2])
+    _make_figures(args.output_dir, stage_rows, final_states, initial_pressures)
     summary = {
         "status": "PRELIMINARY_CHECKS_PASS" if all(c["status"] != "FAIL" for c in checks) else "CHECKS_NEED_REVIEW",
         "checks": checks,
         "scope": "synthetic and numerical verification only; no real 3D geology was evaluated",
+        "pressure_initialization": "brine hydrostatic field with zero gauge pressure at shallow top-cell datum; stage metric also reports overpressure above this field",
         "important_limit": "Passing does not validate field physics or pressure-cap safety; expert review and real-model comparison remain necessary.",
         "outputs": ["verification_checks.csv", "stage_metrics.csv", "synthetic_stage_metrics.png",
                     "synthetic_final_xz_slices.png", "buoyancy_centroid.png", "final_*.npz"],

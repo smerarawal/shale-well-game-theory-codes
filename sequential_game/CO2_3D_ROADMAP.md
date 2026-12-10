@@ -28,6 +28,25 @@ validate a 3D model or establish game-payoff accuracy.
   geomechanics, well indices/completions, or calibrated field physics. Its
   pressure output is not evidence of a field-safe pressure forecast.
 
+### First synthetic verification results (11 December 2026)
+
+The first Kaggle verification run reported preliminary passes for the small
+numerical checks: hydrostatic drift was 2.1e-10 Pa; one-cell-y 3D/2D pressure
+difference was 1.4e-7 Pa and mobile-saturation difference 3.1e-17; gas centroid
+moved 0.316 m shallower over 10 days with gravity and did not move in the
+zero-gravity control; the one-day/half-day run differed by 0.55 Pa in pressure
+and 1.37e-4 in mobile saturation. Six-stage synthetic rollouts had relative
+mass errors around 1e-15 and respected saturation bounds.
+
+That run exposed an initial-condition and figure issue in the rollout cases:
+they began at uniform zero pressure, so the evolving pressure included the
+startup hydrostatic gradient. The plotted central-y plume slice also missed
+the injector cells. The latest runner initializes brine hydrostatically,
+reports overpressure above that initial field, and plots a max-over-y plume
+projection. These corrected rollout outputs still need to be rerun and
+reviewed. The previous mass, parity, and buoyancy checks remain useful as
+limited numerical evidence, not as field validation.
+
 ## Recommended 3D phases
 
 ### Phase 1: specify the physical model and geometry
@@ -58,8 +77,10 @@ validate a 3D model or establish game-payoff accuracy.
 - Have a reservoir-physics reviewer validate the flux, trapping, dissolution,
   and boundary formulations before generating the large training set.
 
-**Current status:** the first code port is present, but none of the checks in
-this phase are marked passed. Keep it experimental until they are completed.
+**Current status:** several small synthetic numerical checks passed, but the
+corrected hydrostatic-initialized rollout has not yet been rerun. Keep the
+solver experimental until the corrected run, refinement study, and physics
+review are complete.
 
 ### Phase 3: build a small 3D trajectory dataset
 

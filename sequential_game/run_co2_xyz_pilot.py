@@ -15,7 +15,8 @@ from pathlib import Path
 
 import numpy as np
 
-from co2_xyz_solver import CO2XYZConfig, CO2XYZSolver, initial_state
+from co2_xyz_solver import (CO2XYZConfig, CO2XYZSolver, hydrostatic_pressure_field,
+                            initial_state)
 
 
 def _parse_well(value: str):
@@ -103,13 +104,16 @@ def _load_real(path):
         for key in ("dx_ft", "dy_ft", "dz_ft"):
             if key in data.files:
                 spacings[key] = float(np.asarray(data[key]).item())
+        p_init_pa = np.asarray(data["p_init_pa"], dtype=np.float64) if "p_init_pa" in data.files else None
     shapes = {v.shape for v in fields.values()}
     if len(shapes) != 1 or len(next(iter(shapes))) != 3:
         raise ValueError("real geology arrays must share one [z,y,x] 3D shape")
-    return fields, spacings
+    if p_init_pa is not None and (p_init_pa.shape != fields["phi"].shape or np.any(~np.isfinite(p_init_pa))):
+        raise ValueError("optional p_init_pa must be a finite [z,y,x] pressure field in Pa")
+    return fields, spacings, p_init_pa
 
 
-def _plot_case(out_dir, state, phi):
+def _plot_case(out_dir, state, phi, pressure_reference_pa):
     try:
         import matplotlib.pyplot as plt
     except ImportError:
@@ -117,23 +121,26 @@ def _plot_case(out_dir, state, phi):
         return
     zmid = state["p_pa"].shape[0] // 2
     fig, ax = plt.subplots(1, 3, figsize=(12, 3.4), constrained_layout=True)
-    im0 = ax[0].imshow(state["p_pa"][zmid] / 1e6, origin="upper", cmap="magma")
-    ax[0].set_title("Pressure change (MPa), middle z")
+    excess = state["p_pa"] - pressure_reference_pa
+    im0 = ax[0].imshow(excess[zmid] / 1e6, origin="upper", cmap="magma", vmin=0)
+    ax[0].set_title("Overpressure above start (MPa), middle z")
     fig.colorbar(im0, ax=ax[0], shrink=0.75)
     im1 = ax[1].imshow(state["sg_mobile"][zmid], origin="upper", vmin=0, cmap="viridis")
     ax[1].set_title("Mobile gas saturation, middle z")
     fig.colorbar(im1, ax=ax[1], shrink=0.75)
-    im2 = ax[2].imshow(np.sum(phi * state["sg_mobile"], axis=1), origin="upper", cmap="viridis")
-    ax[2].set_title("Mobile gas, summed across y")
+    im2 = ax[2].imshow(np.max(state["sg_mobile"], axis=1), origin="upper", cmap="viridis", vmin=0)
+    ax[2].set_title("Mobile gas, maximum over y (z-x projection)")
     fig.colorbar(im2, ax=ax[2], shrink=0.75)
     for i, a in enumerate(ax):
         a.set_xlabel("x cell")
         a.set_ylabel("z cell" if i == 2 else "y cell")
+    ax[2].set_ylabel("z cell (shallow at top)")
     fig.savefig(out_dir / "final_state_slices.png", dpi=160)
     plt.close(fig)
 
 
-def _run_case(name, fields, spacings, wells, args, output_dir, input_hash, source):
+def _run_case(name, fields, spacings, wells, args, output_dir, input_hash, source,
+              p_init_pa=None):
     output_dir.mkdir(parents=True, exist_ok=True)
     cfg = CO2XYZConfig(
         dx_ft=spacings.get("dx_ft", args.dx_ft),
@@ -144,6 +151,15 @@ def _run_case(name, fields, spacings, wells, args, output_dir, input_hash, sourc
     solver = CO2XYZSolver(cfg)
     shape = fields["phi"].shape
     state = initial_state(shape)
+    if p_init_pa is None:
+        pressure_reference_pa = hydrostatic_pressure_field(shape, cfg)
+        pressure_initialization = "brine hydrostatic profile; zero gauge at shallow top-cell datum"
+    else:
+        pressure_reference_pa = np.asarray(p_init_pa, dtype=np.float64).copy()
+        if pressure_reference_pa.shape != shape or np.any(~np.isfinite(pressure_reference_pa)):
+            raise ValueError("p_init_pa must be a finite pressure field matching the geology shape")
+        pressure_initialization = "user-supplied p_init_pa from real-model NPZ"
+    state["p_pa"] = pressure_reference_pa.copy()
     rows = []
     for stage in range(args.stages):
         state, diag, _ = solver.advance(
@@ -154,8 +170,9 @@ def _run_case(name, fields, spacings, wells, args, output_dir, input_hash, sourc
             "geology": name, "stage": stage + 1,
             "elapsed_days": (stage + 1) * args.days_per_stage,
             "pmax_MPa": diag["pmax_pa"] / 1e6,
-            "pmax_increase_MPa": diag["pmax_increase_pa"] / 1e6,
-            "pressure_reference": "zero-gauge initial state; experimental closed-boundary model",
+            "max_overpressure_MPa": float(np.max(state["p_pa"] - pressure_reference_pa)) / 1e6,
+            "pmax_stage_increase_MPa": diag["pmax_increase_pa"] / 1e6,
+            "pressure_initialization": pressure_initialization,
             "max_sg_mobile": diag["max_sg_mobile"],
             "max_sg_trapped": diag["max_sg_trapped"],
             "plume_fraction_sg_ge_0p01": diag["plume_cell_fraction_sg_ge_0p01"],
@@ -173,15 +190,18 @@ def _run_case(name, fields, spacings, wells, args, output_dir, input_hash, sourc
         writer.writeheader()
         writer.writerows(rows)
     np.savez_compressed(output_dir / "final_state.npz", **state,
+                        p_init_pa=pressure_reference_pa,
                         kx_mD=fields["kx_mD"], ky_mD=fields["ky_mD"],
                         kz_mD=fields["kz_mD"], phi=fields["phi"])
-    _plot_case(output_dir, state, fields["phi"])
+    _plot_case(output_dir, state, fields["phi"], pressure_reference_pa)
     manifest = {
         "status": "experimental_unvalidated_solver_output",
         "source": source, "geology": name, "input_sha256_fields": input_hash,
         "shape_zyx": list(shape), "grid_spacings_ft": {
             "dx_ft": cfg.dx_ft, "dy_ft": cfg.dy_ft, "dz_ft": cfg.dz_ft},
         "wells_zyx_rate_m3_s": [list(w) for w in wells],
+        "pressure_initialization": pressure_initialization,
+        "pressure_datum_warning": "zero shallow datum is gauge pressure, not calibrated absolute reservoir pressure",
         "stages": args.stages, "days_per_stage": args.days_per_stage,
         "model_assumptions": ["closed boundaries", "constant phase properties",
             "no capillary pressure", "simplified Land trapping", "local kinetic dissolution",
@@ -219,7 +239,7 @@ def main():
             _run_case(kind, fields, {}, wells, args, args.output_dir / "synthetic" / kind,
                       _hash_fields(fields), f"synthetic:{kind}:seed={args.seed+i}")
     if args.mode in ("real", "both"):
-        fields, spacings = _load_real(args.input)
+        fields, spacings, p_init_pa = _load_real(args.input)
         wells = args.well or []
         if not wells:
             parser.error("real mode requires at least one --well z,y,x,rate_m3_s")
@@ -229,7 +249,8 @@ def main():
                 parser.error(f"well {(z,y,x)} is outside geology shape {fields['phi'].shape}")
         _run_case(args.input.stem, fields, spacings, wells, args,
                   args.output_dir / "real" / args.input.stem,
-                  hashlib.sha256(args.input.read_bytes()).hexdigest(), str(args.input))
+                  hashlib.sha256(args.input.read_bytes()).hexdigest(), str(args.input),
+                  p_init_pa=p_init_pa)
     print(f"Completed. Results: {args.output_dir.resolve()}", flush=True)
 
 

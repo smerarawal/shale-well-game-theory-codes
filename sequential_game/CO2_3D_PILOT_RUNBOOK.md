@@ -94,6 +94,9 @@ three-dimensional `[z,y,x]` shape:
 - `kx_mD`, `ky_mD`, `kz_mD`: directional permeability in mD;
 - `phi`: porosity as a fraction between zero and one;
 - optional scalar `dx_ft`, `dy_ft`, `dz_ft`: cell dimensions in feet.
+- optional `p_init_pa`: finite initial pressure field in Pa with the same
+  `[z,y,x]` shape. Without it, the runner initializes a hydrostatic brine
+  profile with zero gauge pressure at the shallow top-cell datum.
 
 The file must be a genuine 3D geological model. Do not extrude the current 2D
 x-z dataset. Record the source model, units, grid orientation, active-cell
@@ -134,10 +137,11 @@ operating recommendations.
 Each case writes `stage_metrics.csv`, `final_state.npz`,
 `final_state_slices.png`, and `run_manifest.json`. The CSV reports stage-end
 pressure maximum, mobile/trapped saturation, plume fraction, injected CO2, and
-mass-balance residual. The pressure is gauge pressure relative to the zero
-initial state in this closed-boundary prototype. A stage-end maximum does not
-bound within-stage pressure peaks. The run manifest deliberately marks outputs
-as experimental and records the solver limitations.
+mass-balance residual. Synthetic pressure starts in hydrostatic equilibrium;
+`max_overpressure_MPa` reports pressure above that initial field. The zero
+shallow datum is gauge pressure, not calibrated absolute reservoir pressure.
+A stage-end maximum does not bound within-stage pressure peaks. The run
+manifest deliberately marks outputs as experimental and records limitations.
 
 After a successful run, zip the output directory before the Kaggle session
 ends. Keep synthetic and real outputs separate. The required next checks are
