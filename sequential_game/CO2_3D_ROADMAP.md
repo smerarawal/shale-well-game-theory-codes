@@ -44,9 +44,10 @@ validate a 3D model or establish game-payoff accuracy.
 
 ### Phase 2: extend and validate the solver
 
-- Implement a 3D finite-volume pressure solve with x, y, and z face
-  transmissibilities, anisotropic permeability, well source terms, and the
-  chosen boundary conditions.
+- Review and refine the current 3D finite-volume pressure prototype, which has
+  x, y, and z face transmissibilities, anisotropic permeability, point-well
+  source terms, and closed external boundaries. Add other boundary or
+  completion models only after the target static model and game rules are set.
 - Include vertical gravity consistently in phase fluxes. Carry the CO2 state
   variables needed for Markov rollouts: pressure, mobile gas, trapped gas,
   historical maximum gas saturation, and dissolved CO2.
@@ -86,7 +87,7 @@ interference or arbitrary well-placement questions.
 - Re-select the architecture in 3D. The 2D winner may not remain the winner
   because lateral connectivity and 3D well interference add new structure.
 
-## Immediate 2D experiment before the 3D port
+## Optional 2D ablation, separate from the 3D transition
 
 Drop GNN-LSTM. Compare CCS and CCS-GNN with three seeds using six-stage
 pushforward training, first without a plume loss and then with a modest soft-Dice
