@@ -12,6 +12,22 @@ pressure. These averages hide substantially harder cases in the challenging
 synthetic cohort. The results establish a useful 2D baseline; they do not
 validate a 3D model or establish game-payoff accuracy.
 
+## 3D port status (10 December 2026)
+
+- A first research-code port now exists at `co2_xyz_solver.py`. It uses
+  `[z,y,x]` arrays, anisotropic `Kx/Ky/Kz`, 3D face transmissibilities,
+  gravity-aware phase fluxes, point-cell injection sources, and the same
+  simplified trapping/dissolution model as the x-z pilot.
+- This is implementation progress, not validation. No 3D CO2 geology input is
+  currently attached in the project evidence; the available multiwell data is
+  a 2D x-z dataset. Do not extrude that slice and call it a 3D geology.
+- Do not generate surrogate training labels from this port until its equations
+  and numerical behavior have been reviewed and it passes the checks below.
+- It is a closed-boundary, constant-density/viscosity experimental model. It
+  does not yet model capillary pressure, pressure-dependent properties,
+  geomechanics, well indices/completions, or calibrated field physics. Its
+  pressure output is not evidence of a field-safe pressure forecast.
+
 ## Recommended 3D phases
 
 ### Phase 1: specify the physical model and geometry
@@ -41,6 +57,9 @@ validate a 3D model or establish game-payoff accuracy.
 - Have a reservoir-physics reviewer validate the flux, trapping, dissolution,
   and boundary formulations before generating the large training set.
 
+**Current status:** the first code port is present, but none of the checks in
+this phase are marked passed. Keep it experimental until they are completed.
+
 ### Phase 3: build a small 3D trajectory dataset
 
 - Start with homogeneous and layered synthetic blocks, then connected and
@@ -49,6 +68,12 @@ validate a 3D model or establish game-payoff accuracy.
   the same rock field leaking across train and test.
 - Track solver mass residuals, phase saturation bounds, buoyant segregation,
   plume extent, and pressure peaks for each sample before training.
+
+**Required input decision:** use a real 3D static model (with units, grid
+orientation, and Kx/Ky/Kz) if available. Otherwise begin with explicitly
+synthetic homogeneous/layered/channelized 3D realizations and report results as
+synthetic-model evidence only. The existing 2D dataset cannot answer 3D well
+interference or arbitrary well-placement questions.
 
 ### Phase 4: train and compare 3D surrogates
 
