@@ -31,3 +31,7 @@ From the analysis workspace, `weekly_figures.py PATH_TO_DOWNLOADS` rebuilds the 
 ### Wider physics candidate pools
 
 `CO2_PRESSURE_POOL_SWEEP_KAGGLE.ipynb` repeats the 12 eight-operator states from the original integration run. It compares neural Top 3 with physics tie-break pools of 12, 32, 64 and 256, using one full-menu reference per state. It reports changes relative to the 12-candidate arm and writes `co2_pressure_pool_sweep.zip`. Use the same dataset and baseline checkpoint inputs.
+
+### Final pressure policy validation
+
+`CO2_FINAL_PRESSURE_VALIDATION_KAGGLE.ipynb` compares neural Top 3, the frozen pool-32 policy and the pool-256 audit over 24 paired eight-operator states on six pressure-enriched test geologies. The earlier pool sweep geologies and the prior targeted game and scaling exclusions are excluded. Attach the same two inputs as for the pool sweep. The notebook checks the dataset configuration and checkpoint hashes, records decision and coverage targets before evaluation, and writes `co2_final_pressure_validation.zip` with the verdict, per-geology and equilibrium summaries, paired outcomes and figure.
