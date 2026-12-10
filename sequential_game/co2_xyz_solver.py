@@ -332,7 +332,7 @@ class CO2XYZSolver:
             for _ in range(64):
                 p_new = self._pressure(st["p_pa"], poro, *faces, qwell, dt, gravity_sign)
                 fluxes = self._phase_fluxes(p_new, kx, ky, kz, lamw, lamg, gravity_sign)
-                qxw, qxg, qyw, qyg, qzw, qzg = fluxes
+                qxw, qyw, qxg, qyg, qzw, qzg = fluxes
                 stable = self._stable_dt(poro, sg_mob, sg_trap, qxw, qyw, qxg, qyg, qzw, qzg, wells)
                 if stable >= dt * (1.0 - 1e-10):
                     cfl_ok = True
