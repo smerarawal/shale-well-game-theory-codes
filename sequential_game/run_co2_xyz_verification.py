@@ -21,8 +21,11 @@ from run_co2_xyz_pilot import _default_wells, _synthetic_geology
 def _write_csv(path, rows):
     if not rows:
         return
+    # Each check reports a different set of diagnostics. Preserve the union of
+    # those columns; DictWriter otherwise rejects later rows with extra keys.
+    fieldnames = list(dict.fromkeys(key for row in rows for key in row))
     with path.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=list(rows[0]))
+        writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="raise")
         writer.writeheader()
         writer.writerows(rows)
 
