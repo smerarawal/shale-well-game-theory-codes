@@ -146,6 +146,10 @@ def adaptive_decide(
     width_scale = {a: max(float(ensemble_spread_pa[a]), margins.spread_floor_pa) for a in ranked}
     lower = {a: float(predicted_peak_pa[a]) - margins.q_below * width_scale[a] for a in ranked}
     upper = {a: float(predicted_peak_pa[a]) + margins.q_above * width_scale[a] for a in ranked}
+    uncalibrated = not (isfinite(margins.q_below) and isfinite(margins.q_above))
+    if uncalibrated:
+        force_full = True
+        force_full_reason = "insufficient_finite_sample_calibration"
     outcomes: dict[int, object] = {}
     trigger: dict[int, str] = {a: "initial_surrogate_shortlist" for a in ranked[:initial_k]}
     pruned: dict[int, str] = {}
