@@ -9,10 +9,35 @@ import pandas as pd
 
 from co2_xz_solver import CO2XZConfig,CO2XZSolver,initial_state
 from decision import SolverOutcome,decide
+from adaptive_policy import adaptive_decide,fit_pressure_margins,PressureMargins
 from shortlist import settings
 
 
 TOL=1e-8
+
+
+def geology_descriptor(geo):
+    """Compact, interpretable descriptors used by the geology support guard."""
+    values={}
+    for key in ("kx_mD","kz_mD"):
+        logk=np.log10(np.maximum(np.asarray(geo[key],dtype=float),1e-12))
+        for tag,q in (("p05",5),("p50",50),("p95",95)):
+            values[f"log10_{key}_{tag}"]=float(np.percentile(logk,q))
+        values[f"log10_{key}_std"]=float(np.std(logk))
+    phi=np.asarray(geo["phi"],dtype=float)
+    values.update(phi_mean=float(phi.mean()),phi_std=float(phi.std()),
+        phi_p05=float(np.percentile(phi,5)),phi_p95=float(np.percentile(phi,95)))
+    return values
+
+
+def outside_calibration_support(geo,cohort,support):
+    """Return true when any geology descriptor leaves observed validation bounds."""
+    if support is None or cohort not in support:
+        return True
+    descriptor=geology_descriptor(geo)
+    bounds=support[cohort]
+    return any(name not in bounds or value<bounds[name][0] or value>bounds[name][1]
+               for name,value in descriptor.items())
 
 
 def well_layout(shape,operators,wells_per_operator,layout,spacing):
@@ -90,7 +115,8 @@ def nash_sets(masses,peaks,cap,damage,players):
 
 
 def same_state_case(geo,gid,cohort,operators,wells_per_operator,layout,spec,tr,members,device,
-                    stages,shortlist_size,cap,damage,positive_rate,pipe_multiple,batch_size):
+                    stages,shortlist_size,cap,damage,positive_rate,pipe_multiple,batch_size,
+                    adaptive_margins=None,adaptive_support=None):
     solver,seconds,inputs,actions,requests,rates,sites=make_case(
         geo,operators,wells_per_operator,layout,spec,positive_rate,pipe_multiple)
     mass_by_operator=rates*seconds*solver.cfg.rho_co2_kg_m3
@@ -103,8 +129,11 @@ def same_state_case(geo,gid,cohort,operators,wells_per_operator,layout,spec,tr,m
         inference_start=perf_counter()
         fields={k:np.repeat(np.asarray(state[k],dtype=np.float32)[None],len(actions),axis=0)
                 for k in tr.STATE_KEYS}
-        pressure_delta=np.mean([tr.predict_delta(m["model"],inputs,m["stats"],m["rate_scale"],
-            device,batch=batch_size,dynamic=fields)[:,0] for m in members],axis=0)
+        member_deltas=[tr.predict_delta(m["model"],inputs,m["stats"],m["rate_scale"],
+            device,batch=batch_size,dynamic=fields)[:,0] for m in members]
+        member_peaks=np.stack([(fields["p_pa"]+delta).max(axis=(1,2)) for delta in member_deltas])
+        ensemble_spread=np.std(member_peaks,axis=0)
+        pressure_delta=np.mean(member_deltas,axis=0)
         predicted=(fields["p_pa"]+pressure_delta).max(axis=(1,2))
         order=rank_pressure(predicted,planned_mass,cap,damage)
         inference_s=perf_counter()-inference_start
@@ -112,13 +141,14 @@ def same_state_case(geo,gid,cohort,operators,wells_per_operator,layout,spec,tr,m
         def verifier():
             archive={}
             def evaluate(j):
+                solver_start=perf_counter()
                 wells=[(*cell,float(rates[j,i]/len(own))) for i,own in enumerate(sites)
                        for cell in own if rates[j,i]>0.]
                 following,diag,_=solver.advance(*rocking,state,wells,seconds)
                 peak=float(diag["pmax_pa"])
                 injection=float(diag["injected_co2_kg_stage"])
                 outcome=SolverOutcome(peak,injection-damage*(max(peak-cap,0.)/1e6)**2)
-                archive[j]=(following,outcome,injection)
+                archive[j]=(following,outcome,injection,perf_counter()-solver_start)
                 return outcome
             return evaluate,archive
 
@@ -151,9 +181,30 @@ def same_state_case(geo,gid,cohort,operators,wells_per_operator,layout,spec,tr,m
         gap=(full_data[exact][1].score-fast_data[chosen][1].score
              if chosen is not None and exact is not None else np.nan)
         tol=max(1.,.01*abs(full_data[exact][1].score)) if exact is not None else np.nan
+        adaptive=None
+        adaptive_gap=np.nan
+        adaptive_solver_s=np.nan
+        if adaptive_margins is not None:
+            if cohort not in adaptive_margins:
+                raise ValueError(f"No validation-calibrated pressure interval for cohort {cohort}")
+            mass_map={j:float(planned_mass[j]) for j in range(len(actions))}
+            prediction_map={j:float(predicted[j]) for j in range(len(actions))}
+            spread_map={j:float(ensemble_spread[j]) for j in range(len(actions))}
+            adaptive=adaptive_decide(order,min(shortlist_size,len(order)),cap,mass_map,
+                prediction_map,spread_map,adaptive_margins[cohort],
+                lambda j:full_data[j][1],
+                force_full=outside_calibration_support(geo,cohort,adaptive_support),
+                force_full_reason="geology_outside_validation_support")
+            adaptive_solver_s=sum(full_data[j][3] for j in adaptive.verified)
+            if adaptive.selected is not None and exact is not None:
+                adaptive_gap=(full_data[exact][1].score-full_data[adaptive.selected][1].score)
+        else:
+            # The fixed Top-K policy supplies the baseline trajectory when
+            # this run is only collecting validation residuals.
+            adaptive_margins = None
         common=dict(cohort=cohort,geology=gid,operators=operators,wells_per_operator=wells_per_operator,
                     wells=operators*wells_per_operator,layout=layout,stage=stage+1)
-        records.append(dict(**common,menu_size=len(actions),
+        record=dict(**common,menu_size=len(actions),
             selected_action=chosen,oracle_action=exact,
             exact_match=chosen is not None and chosen==exact,
             near_optimal=bool(np.isfinite(gap) and gap<=tol),
@@ -168,23 +219,69 @@ def same_state_case(geo,gid,cohort,operators,wells_per_operator,layout,spec,tr,m
             solver_pure=len(pure),solver_cap_nash=len(gne),surrogate_pure=len(pred_pure),
             surrogate_cap_nash=len(pred_gne),matched_pure=len(pure & pred_pure),
             matched_cap_nash=len(gne & pred_gne),pure_sets_equal=pure==pred_pure,
-            cap_nash_sets_equal=gne==pred_gne,maximum_active_wells=int(inputs["well_count_map"].sum(axis=(1,2)).max())))
+            cap_nash_sets_equal=gne==pred_gne,maximum_active_wells=int(inputs["well_count_map"].sum(axis=(1,2)).max()))
+        if adaptive is not None:
+            trigger_map=dict(adaptive.trigger_by_action)
+            lower_map=dict(adaptive.pressure_lower_pa)
+            upper_map=dict(adaptive.pressure_upper_pa)
+            adaptive_choice=adaptive.selected
+            adaptive_record=dict(adaptive_selected_action=adaptive_choice,
+                adaptive_exact_match=adaptive_choice is not None and adaptive_choice==exact,
+                adaptive_near_optimal=bool(np.isfinite(adaptive_gap) and adaptive_gap<=tol),
+                adaptive_feasible=adaptive_choice is not None,
+                adaptive_regret=adaptive_gap,
+                adaptive_verified_calls=len(adaptive.verified),
+                adaptive_full_menu_calls=len(actions),
+                adaptive_pruned_calls=len(adaptive.pruned),
+                adaptive_full_menu=adaptive.full_menu,
+                adaptive_reason=adaptive.reason,
+                adaptive_solver_s=adaptive_solver_s,
+                adaptive_total_s=inference_s+adaptive_solver_s,
+                adaptive_speedup_vs_full=(oracle_s/(inference_s+adaptive_solver_s)
+                    if inference_s+adaptive_solver_s>0 else np.nan),
+                adaptive_interval_coverage=sum(lower_map[j]<=true[j]<=upper_map[j]
+                    for j in range(len(actions))),
+                adaptive_interval_actions=len(actions),
+                adaptive_false_infeasible=sum(lower_map[j]>cap and true[j]<=cap
+                    for j in range(len(actions))),
+                adaptive_missed_better_feasible=sum(
+                    true[j]<=cap and (adaptive_choice is None or
+                    (full_data[j][1].score>full_data[adaptive_choice][1].score+1e-7) or
+                    (abs(full_data[j][1].score-full_data[adaptive_choice][1].score)<=1e-7 and
+                     true[j]<full_data[adaptive_choice][1].peak_pa-1.0))
+                    for j in range(len(actions))),
+                adaptive_triggers={name:sum(name in str(reason).split("|")
+                    for _action,reason in adaptive.trigger_by_action)
+                    for name in sorted({tag for reason in trigger_map.values()
+                                        for tag in str(reason).split("|")})})
+            record.update(adaptive_record)
+        records.append(record)
         rank_ids={j:i+1 for i,j in enumerate(order)}
         for j in range(len(actions)):
             menus.append(dict(**common,action=j,requested_rate_m3_s=requests[j].tolist(),
                 realized_rate_m3_s=rates[j].tolist(),rank=rank_ids[j],solver_peak_mpa=true[j]/1e6,
-                neural_peak_mpa=predicted[j]/1e6,solver_mass_kg=amount[j],in_shortlist=j in proposal.shortlist,
+                neural_peak_mpa=predicted[j]/1e6,ensemble_spread_mpa=ensemble_spread[j]/1e6,
+                solver_mass_kg=amount[j],solver_seconds=full_data[j][3],in_shortlist=j in proposal.shortlist,
+                adaptive_checked=(adaptive is not None and j in adaptive.verified),
+                adaptive_trigger=(dict(adaptive.trigger_by_action).get(j) if adaptive is not None else None),
+                adaptive_pressure_lower_mpa=(dict(adaptive.pressure_lower_pa).get(j, np.nan)/1e6
+                    if adaptive is not None else np.nan),
+                adaptive_pressure_upper_mpa=(dict(adaptive.pressure_upper_pa).get(j, np.nan)/1e6
+                    if adaptive is not None else np.nan),
                 solver_pure=j in pure,solver_cap_nash=j in gne,
                 surrogate_pure=j in pred_pure,surrogate_cap_nash=j in pred_gne))
         if chosen is None:
             break
-        state=fast_data[chosen][0]
+        # When adaptive margins are supplied, propagate the action selected by
+        # the adaptive policy so later stages follow its own reachable path.
+        state=(full_data[adaptive.selected][0] if adaptive is not None and adaptive.selected is not None
+               else fast_data[chosen][0])
     return records,menus,sites
 
 
-def geology_rows(tr,data_dir,cohorts,per_cohort,exclude,seed):
+def geology_rows(tr,data_dir,cohorts,per_cohort,exclude,seed,split="test"):
     for offset,cohort in enumerate(cohorts):
-        data=tr.load_cohort(data_dir,"test",cohort)
+        data=tr.load_cohort(data_dir,split,cohort)
         ids=sorted(set(map(int,data["geology_seed"]))-set(exclude))
         if len(ids)<per_cohort:
             raise ValueError(f"Only {len(ids)} eligible test seeds for {cohort}")
@@ -198,7 +295,8 @@ def geology_rows(tr,data_dir,cohorts,per_cohort,exclude,seed):
 def run(data_dir,out,config,tr,members,device,cohorts=("friendly","challenging","upper_ness"),
         per_cohort=1,operators=(2,4,8),well_counts=(1,2),layouts=("spread","clustered"),
         max_wells=8,stages=2,shortlist_size=3,cap=5e6,damage=1.,positive_rate=.5,
-        pipe_multiple=2.,batch_size=32,exclude=(41050,241001,241041,241042,241049,2141000,2141027,2141036,2141045)):
+        pipe_multiple=2.,batch_size=32,exclude=(41050,241001,241041,241042,241049,2141000,2141027,2141036,2141045),
+        split="test",adaptive_margins=None,adaptive_support=None):
     if per_cohort<1 or not 1<=stages<=6 or not 0<positive_rate<=1 or pipe_multiple<=0 or batch_size<1:
         raise ValueError("Invalid sampling, horizon, rate, capacity, or batch size")
     if any(n not in (2,4,8) for n in operators) or any(n<1 for n in well_counts):
@@ -211,16 +309,18 @@ def run(data_dir,out,config,tr,members,device,cohorts=("friendly","challenging",
     rows=[]
     cells=[]
     failures=[]
-    sampled=list(geology_rows(tr,data_dir,cohorts,per_cohort,exclude,1207))
+    sampled=list(geology_rows(tr,data_dir,cohorts,per_cohort,exclude,1207,split=split))
     grid=[(n,w,layout) for n,w,layout in product(operators,well_counts,layouts) if n*w<=max_wells]
     if not grid:
         raise ValueError("Configured maximum wells excludes every comparison")
     count_plan=sum(2**n*stages for n,w,layout in grid)*len(sampled)
-    metadata=dict(split="retrospective test",cohort_geology=[(c,g) for c,g,_ in sampled],
+    metadata=dict(split=split,cohort_geology=[(c,g) for c,g,_ in sampled],
                   excluded_previously_used_ids=list(exclude),grid=grid,solver=spec,
                   estimated_full_menu_calls=count_plan,horizon=stages,cap_pa=cap,positive_rate_fraction=positive_rate,
                   field_pipeline_multiple_of_rate=pipe_multiple,damage_per_mpa2=damage,shortlist=shortlist_size,
                   nash="finite one-stage private payoffs including allocated pressure damage",
+                  adaptive_solver_policy=adaptive_margins is not None,
+                  geology_support_guard=adaptive_support is not None,
                   scope="same settings and geography, oracle on verified policy states, binary requested rates")
     (out/"scenario.json").write_text(json.dumps(metadata,indent=2),encoding="utf-8")
     print(f"{len(sampled)*len(grid)} matched layout cases, up to {count_plan} full-menu solver calls",flush=True)
@@ -228,7 +328,8 @@ def run(data_dir,out,config,tr,members,device,cohorts=("friendly","challenging",
         for n,w,layout in grid:
             try:
                 case,menu,sites=same_state_case(geo,gid,cohort,n,w,layout,spec,tr,members,device,
-                        stages,shortlist_size,cap,damage,positive_rate,pipe_multiple,batch_size)
+                        stages,shortlist_size,cap,damage,positive_rate,pipe_multiple,batch_size,
+                        adaptive_margins=adaptive_margins,adaptive_support=adaptive_support)
             except (FloatingPointError,RuntimeError) as error:
                 failures.append(dict(cohort=cohort,geology=gid,operators=n,wells_per_operator=w,
                                      layout=layout,error=str(error)))
@@ -237,7 +338,7 @@ def run(data_dir,out,config,tr,members,device,cohorts=("friendly","challenging",
                 continue
             rows.extend(case)
             cells.append(dict(cohort=cohort,geology=gid,operators=n,wells_per_operator=w,
-                              layout=layout,sites=sites))
+                              layout=layout,sites=sites,geology_descriptor=geology_descriptor(geo)))
             slug=f"{gid}_n{n}_w{w}_{layout}"
             pd.DataFrame(menu).to_csv(out/f"action_menu_{slug}.csv",index=False)
             pd.DataFrame(rows).to_csv(out/"state_results.csv",index=False)
@@ -262,5 +363,298 @@ def run(data_dir,out,config,tr,members,device,cohorts=("friendly","challenging",
         pure_set_matches=("pure_sets_equal","sum"),cap_nash_set_matches=("cap_nash_sets_equal","sum")).reset_index()
     summary["solver_call_reduction"]=1-summary.verified_calls/summary.full_calls
     summary["measured_time_ratio"]=summary.full_s/summary.verified_s
+    if adaptive_margins is not None:
+        adaptive_group=data.groupby(["operators","wells_per_operator","layout","cohort"])
+        adaptive_summary=adaptive_group.agg(adaptive_states=("stage","size"),
+            adaptive_exact_matches=("adaptive_exact_match","sum"),
+            adaptive_near_optimal_states=("adaptive_near_optimal","sum"),
+            adaptive_feasible_states=("adaptive_feasible","sum"),
+            adaptive_full_menus=("adaptive_full_menu","sum"),
+            adaptive_verified_calls=("adaptive_verified_calls","sum"),
+            adaptive_pruned_calls=("adaptive_pruned_calls","sum"),
+            adaptive_regret_mean=("adaptive_regret","mean"),
+            adaptive_solver_s=("adaptive_solver_s","sum"),
+            adaptive_total_s=("adaptive_total_s","sum"),
+            adaptive_speedup_mean=("adaptive_speedup_vs_full","mean"),
+            adaptive_interval_covered=("adaptive_interval_coverage","sum"),
+            adaptive_interval_actions=("adaptive_interval_actions","sum"),
+            adaptive_false_infeasible=("adaptive_false_infeasible","sum"),
+            adaptive_missed_better_feasible=("adaptive_missed_better_feasible","sum")).reset_index()
+        summary=summary.merge(adaptive_summary,on=["operators","wells_per_operator","layout","cohort"],how="left")
+        summary["adaptive_call_reduction"]=1-summary.adaptive_verified_calls/summary.full_calls
+        summary["adaptive_empirical_interval_coverage"]=summary.adaptive_interval_covered/summary.adaptive_interval_actions
+        summary["adaptive_time_speedup_vs_full"]=summary.full_s/summary.adaptive_total_s
     summary.to_csv(out/"scaling_summary.csv",index=False)
     return summary
+
+
+def _json_safe_margin(margin):
+    return {"cohort":margin.cohort,
+        "q_below":margin.q_below if np.isfinite(margin.q_below) else None,
+        "q_above":margin.q_above if np.isfinite(margin.q_above) else None,
+        "calibration_geologies":margin.calibration_geologies,"source":margin.source,
+        "alpha":margin.alpha,"spread_floor_pa":margin.spread_floor_pa}
+
+
+def _load_calibration_support(layouts_path):
+    layouts=json.loads(layouts_path.read_text(encoding="utf-8"))
+    grouped={}
+    for row in layouts:
+        cohort=row["cohort"]
+        grouped.setdefault(cohort,{})[int(row["geology"])]=row["geology_descriptor"]
+    support={}
+    for cohort,geologies in grouped.items():
+        names=next(iter(geologies.values())).keys()
+        support[cohort]={name:[min(d[name] for d in geologies.values()),
+                               max(d[name] for d in geologies.values())] for name in names}
+    return support
+
+
+def run_adaptive_solver_audit(data_dir,out,config,tr,members,device,
+        cohorts=("friendly","intermediate","challenging","tarbert","upper_ness"),
+        calibration_geologies_per_cohort=10,test_geologies_per_cohort=4,
+        calibration_alpha=.10,minimum_calibration_geologies=9,
+        operators=(2,4,8),well_counts=(1,2),layouts=("spread","clustered"),
+        max_wells=8,stages=2,shortlist_size=3,cap=5e6,damage=1.,positive_rate=.5,
+        pipe_multiple=2.,batch_size=32):
+    """Calibrate on validation geologies, then test one frozen policy on held-out cases."""
+    out.mkdir(parents=True,exist_ok=True)
+    calibration_out=out/"validation_calibration"
+    test_out=out/"heldout_test"
+    for folder in (calibration_out,test_out):
+        folder.mkdir(parents=True,exist_ok=True)
+        for pattern in ("action_menu_*.csv","state_results.csv","scaling_summary.csv",
+                        "layouts.json","scenario.json","incomplete_cases.csv"):
+            for stale in folder.glob(pattern):
+                stale.unlink()
+    print("Phase 1/2: calibrating pressure intervals on validation geologies",flush=True)
+    run(data_dir,calibration_out,config,tr,members,device,cohorts=cohorts,
+        per_cohort=calibration_geologies_per_cohort,operators=(8,),well_counts=(1,),
+        layouts=("spread",),max_wells=max_wells,stages=stages,shortlist_size=shortlist_size,
+        cap=cap,damage=damage,positive_rate=positive_rate,pipe_multiple=pipe_multiple,
+        batch_size=batch_size,exclude=(),split="validation")
+    cal_meta=json.loads((calibration_out/"scenario.json").read_text(encoding="utf-8"))
+    calibration_counts={c:sum(1 for cc,_gid in cal_meta["cohort_geology"] if cc==c)
+                        for c in cohorts}
+    if cal_meta.get("incomplete_cases",0) or any(
+            calibration_counts[c]<calibration_geologies_per_cohort for c in cohorts):
+        raise RuntimeError(f"Incomplete validation calibration cases: {calibration_counts}; "
+                           "do not deploy adaptive thresholds from a partial calibration set")
+    menu_files=sorted(calibration_out.glob("action_menu_*.csv"))
+    if not menu_files:
+        raise RuntimeError("Validation calibration wrote no complete action menus")
+    calibration=pd.concat([pd.read_csv(path) for path in menu_files],ignore_index=True)
+    rows=[]
+    for row in calibration.itertuples(index=False):
+        rows.append(dict(cohort=row.cohort,geology=row.geology,
+            actual_peak_pa=float(row.solver_peak_mpa)*1e6,
+            predicted_peak_pa=float(row.neural_peak_mpa)*1e6,
+            ensemble_spread_pa=float(row.ensemble_spread_mpa)*1e6))
+    margins=fit_pressure_margins(rows,alpha=calibration_alpha,
+        minimum_geologies=minimum_calibration_geologies)
+    support=_load_calibration_support(calibration_out/"layouts.json")
+    margin_json={cohort:_json_safe_margin(margin) for cohort,margin in margins.items()}
+    calibration_report={"split":"validation","alpha":calibration_alpha,
+        "minimum_calibration_geologies":minimum_calibration_geologies,
+        "geologies_per_cohort":{c:m.calibration_geologies for c,m in margins.items()},
+        "pressure_margins":margin_json,"geology_descriptor_bounds":support,
+        "scope":"N=8, one well per operator, spread layout; two-stage baseline-reachable trajectories",
+        "warning":"Empirical geology-level calibration. It is not a formal physical safety guarantee."}
+    (out/"adaptive_calibration.json").write_text(json.dumps(calibration_report,indent=2),encoding="utf-8")
+    print("Calibration multipliers:",json.dumps(margin_json,sort_keys=True),flush=True)
+
+    print("Phase 2/2: evaluating frozen triggers on held-out test geologies",flush=True)
+    summary=run(data_dir,test_out,config,tr,members,device,cohorts=cohorts,
+        per_cohort=test_geologies_per_cohort,operators=operators,well_counts=well_counts,
+        layouts=layouts,max_wells=max_wells,stages=stages,shortlist_size=shortlist_size,
+        cap=cap,damage=damage,positive_rate=positive_rate,pipe_multiple=pipe_multiple,
+        batch_size=batch_size,split="test",adaptive_margins=margins,adaptive_support=support)
+    calibration_meta=cal_meta
+    test_meta=json.loads((test_out/"scenario.json").read_text(encoding="utf-8"))
+    cal_ids={(str(c),int(g)) for c,g in calibration_meta["cohort_geology"]}
+    test_ids={(str(c),int(g)) for c,g in test_meta["cohort_geology"]}
+    overlap=sorted(cal_ids & test_ids)
+    if overlap:
+        raise RuntimeError(f"Validation/test geology leakage detected: {overlap}")
+    test_counts={c:sum(1 for cc,_gid in test_meta["cohort_geology"] if cc==c) for c in cohorts}
+    expected_completed=sum(test_counts.values())*len(test_meta["grid"])
+    if (test_meta.get("incomplete_cases",0) or
+            any(test_counts[c]<test_geologies_per_cohort for c in cohorts) or
+            test_meta.get("completed_cases",0)<expected_completed):
+        raise RuntimeError(f"Incomplete held-out solver audit: sampled={test_counts}, "
+                           f"completed={test_meta.get('completed_cases')}/{expected_completed}, "
+                           f"failures={test_meta.get('incomplete_cases')}; no policy verdict is valid")
+    states=pd.read_csv(test_out/"state_results.csv")
+    menu_files=sorted(test_out.glob("action_menu_*.csv"))
+    action_rows=pd.concat([pd.read_csv(path) for path in menu_files],ignore_index=True)
+    coverage_rows=[]
+    for cohort,frame in action_rows.groupby("cohort"):
+        within=(frame.adaptive_pressure_lower_mpa<=frame.solver_peak_mpa)&(
+                 frame.solver_peak_mpa<=frame.adaptive_pressure_upper_mpa)
+        false_infeasible=(frame.adaptive_pressure_lower_mpa>cap/1e6)&(
+                           frame.solver_peak_mpa<=cap/1e6)
+        forced=frame.adaptive_trigger.fillna("").str.startswith(
+            "forced_full_solver:geology_outside_validation_support")
+        geology_coverage=[]
+        for _gid,geo_frame in frame.groupby("geology"):
+            geo_within=(geo_frame.adaptive_pressure_lower_mpa<=geo_frame.solver_peak_mpa)&(
+                        geo_frame.solver_peak_mpa<=geo_frame.adaptive_pressure_upper_mpa)
+            geology_coverage.append(bool(geo_within.all()))
+        coverage_rows.append(dict(cohort=cohort,geologies=len(geology_coverage),actions=len(frame),
+            interval_coverage=float(within.mean()),fully_covered_geology_fraction=float(np.mean(geology_coverage)),
+            false_infeasible=int(false_infeasible.sum()),ood_forced_full_actions=int(forced.sum())))
+    cohort_coverage=pd.DataFrame(coverage_rows)
+    cohort_coverage.to_csv(out/"adaptive_test_coverage_by_cohort.csv",index=False)
+    trigger_rows=[]
+    for cohort,frame in action_rows.groupby("cohort"):
+        counts={}
+        for text in frame.adaptive_trigger.dropna().astype(str):
+            for name in text.split("|"):
+                counts[name]=counts.get(name,0)+1
+        trigger_rows.extend(dict(cohort=cohort,trigger=name,action_rows=count)
+                            for name,count in sorted(counts.items()))
+    pd.DataFrame(trigger_rows).to_csv(out/"adaptive_trigger_counts.csv",index=False)
+    n_states=len(states)
+    total_actions=int(states.adaptive_interval_actions.sum())
+    action_coverage=float(states.adaptive_interval_coverage.sum()/max(1,total_actions))
+    geology_coverage=[]
+    for _key,frame in action_rows.groupby(["cohort","geology"]):
+        within=(frame.adaptive_pressure_lower_mpa<=frame.solver_peak_mpa)&(
+                frame.solver_peak_mpa<=frame.adaptive_pressure_upper_mpa)
+        geology_coverage.append(bool(within.all()))
+    coverage=float(np.mean(geology_coverage)) if geology_coverage else 0.0
+    minimum_cohort_coverage=float(cohort_coverage.fully_covered_geology_fraction.min())
+    false_infeasible=int(states.adaptive_false_infeasible.sum())
+    missed=int(states.adaptive_missed_better_feasible.sum())
+    near_optimal=float(states.adaptive_near_optimal.mean()) if n_states else 0.0
+    call_reduction=float(1-states.adaptive_verified_calls.sum()/max(1,states.full_menu_calls.sum()))
+    recommendation=("candidate_for_guarded_use" if coverage>=1-calibration_alpha and
+        minimum_cohort_coverage>=1-calibration_alpha and
+        false_infeasible==0 and missed==0 and near_optimal>=.99 and call_reduction>0
+        else "retain_exhaustive_fallback_and_refine_calibration")
+    verdict={"recommendation":recommendation,"test_states":n_states,
+        "validation_test_geology_overlap":overlap,
+        "test_geology_family_coverage":coverage,"test_action_interval_coverage":action_coverage,
+        "minimum_cohort_geology_family_coverage":minimum_cohort_coverage,
+        "target_geology_family_coverage":1-calibration_alpha,
+        "false_infeasible_actions":false_infeasible,"missed_better_feasible_actions":missed,
+        "adaptive_exact_action_match_fraction":float(states.adaptive_exact_match.mean()) if n_states else 0.0,
+        "adaptive_near_optimal_fraction":near_optimal,"adaptive_solver_call_reduction":call_reduction,
+        "adaptive_test_time_speedup_vs_full":float(states.full_solver_s.sum()/
+            max(1e-12,states.adaptive_total_s.sum())),
+        "limitations":["Short multi-stage test, binary rate menu, tested solver and geology support only.",
+            "Pressure interval coverage is empirical and does not prove real-reservoir safety.",
+            "Use exhaustive solver for any checkpoint, action menu, or geology outside this tested scope."]}
+    (out/"adaptive_policy_verdict.json").write_text(json.dumps(verdict,indent=2),encoding="utf-8")
+    print("Adaptive held-out verdict:",json.dumps(verdict,sort_keys=True),flush=True)
+    print("Saved adaptive audit:",out,flush=True)
+    return summary,verdict
+
+
+def _json_safe_margin(margin):
+    return {"cohort":margin.cohort,
+        "q_below":margin.q_below if np.isfinite(margin.q_below) else None,
+        "q_above":margin.q_above if np.isfinite(margin.q_above) else None,
+        "calibration_geologies":margin.calibration_geologies,"source":margin.source,
+        "alpha":margin.alpha,"spread_floor_pa":margin.spread_floor_pa}
+
+
+def _load_calibration_support(layouts_path):
+    layouts=json.loads(layouts_path.read_text(encoding="utf-8"))
+    grouped={}
+    for row in layouts:
+        cohort=row["cohort"]
+        grouped.setdefault(cohort,{})[int(row["geology"])]=row["geology_descriptor"]
+    support={}
+    for cohort,geologies in grouped.items():
+        names=next(iter(geologies.values())).keys()
+        support[cohort]={name:[min(d[name] for d in geologies.values()),
+                               max(d[name] for d in geologies.values())] for name in names}
+    return support
+
+
+def run_adaptive_solver_audit(data_dir,out,config,tr,members,device,
+        cohorts=("friendly","intermediate","challenging","tarbert","upper_ness"),
+        calibration_geologies_per_cohort=10,test_geologies_per_cohort=4,
+        calibration_alpha=.10,minimum_calibration_geologies=9,
+        operators=(2,4,8),well_counts=(1,2),layouts=("spread","clustered"),
+        max_wells=8,stages=2,shortlist_size=3,cap=5e6,damage=1.,positive_rate=.5,
+        pipe_multiple=2.,batch_size=32):
+    """Calibrate on validation geologies, then test one frozen policy on held-out cases."""
+    out.mkdir(parents=True,exist_ok=True)
+    calibration_out=out/"validation_calibration"
+    test_out=out/"heldout_test"
+    print("Phase 1/2: calibrating pressure intervals on validation geologies",flush=True)
+    run(data_dir,calibration_out,config,tr,members,device,cohorts=cohorts,
+        per_cohort=calibration_geologies_per_cohort,operators=(8,),well_counts=(1,),
+        layouts=("spread",),max_wells=max_wells,stages=stages,shortlist_size=shortlist_size,
+        cap=cap,damage=damage,positive_rate=positive_rate,pipe_multiple=pipe_multiple,
+        batch_size=batch_size,exclude=(),split="validation")
+    menu_files=sorted(calibration_out.glob("action_menu_*.csv"))
+    if not menu_files:
+        raise RuntimeError("Validation calibration wrote no complete action menus")
+    calibration=pd.concat([pd.read_csv(path) for path in menu_files],ignore_index=True)
+    rows=[]
+    for row in calibration.itertuples(index=False):
+        rows.append(dict(cohort=row.cohort,geology=row.geology,
+            actual_peak_pa=float(row.solver_peak_mpa)*1e6,
+            predicted_peak_pa=float(row.neural_peak_mpa)*1e6,
+            ensemble_spread_pa=float(row.ensemble_spread_mpa)*1e6))
+    margins=fit_pressure_margins(rows,alpha=calibration_alpha,
+        minimum_geologies=minimum_calibration_geologies)
+    support=_load_calibration_support(calibration_out/"layouts.json")
+    margin_json={cohort:_json_safe_margin(margin) for cohort,margin in margins.items()}
+    calibration_report={"split":"validation","alpha":calibration_alpha,
+        "minimum_calibration_geologies":minimum_calibration_geologies,
+        "geologies_per_cohort":{c:m.calibration_geologies for c,m in margins.items()},
+        "pressure_margins":margin_json,"geology_descriptor_bounds":support,
+        "scope":"N=8, one well per operator, spread layout; two-stage baseline-reachable trajectories",
+        "warning":"Empirical geology-level calibration. It is not a formal physical safety guarantee."}
+    (out/"adaptive_calibration.json").write_text(json.dumps(calibration_report,indent=2),encoding="utf-8")
+    print("Calibration multipliers:",json.dumps(margin_json,sort_keys=True),flush=True)
+
+    print("Phase 2/2: evaluating frozen triggers on held-out test geologies",flush=True)
+    summary=run(data_dir,test_out,config,tr,members,device,cohorts=cohorts,
+        per_cohort=test_geologies_per_cohort,operators=operators,well_counts=well_counts,
+        layouts=layouts,max_wells=max_wells,stages=stages,shortlist_size=shortlist_size,
+        cap=cap,damage=damage,positive_rate=positive_rate,pipe_multiple=pipe_multiple,
+        batch_size=batch_size,split="test",adaptive_margins=margins,adaptive_support=support)
+    states=pd.read_csv(test_out/"state_results.csv")
+    menu_files=sorted(test_out.glob("action_menu_*.csv"))
+    action_rows=pd.concat([pd.read_csv(path) for path in menu_files],ignore_index=True)
+    coverage_rows=[]
+    for cohort,frame in action_rows.groupby("cohort"):
+        within=(frame.adaptive_pressure_lower_mpa<=frame.solver_peak_mpa)&(
+                 frame.solver_peak_mpa<=frame.adaptive_pressure_upper_mpa)
+        false_infeasible=(frame.adaptive_pressure_lower_mpa>cap/1e6)&(
+                           frame.solver_peak_mpa<=cap/1e6)
+        forced=frame.adaptive_trigger.fillna("").str.startswith(
+            "forced_full_solver:geology_outside_validation_support")
+        coverage_rows.append(dict(cohort=cohort,actions=len(frame),
+            interval_coverage=float(within.mean()),false_infeasible=int(false_infeasible.sum()),
+            ood_forced_full_actions=int(forced.sum())))
+    cohort_coverage=pd.DataFrame(coverage_rows)
+    cohort_coverage.to_csv(out/"adaptive_test_coverage_by_cohort.csv",index=False)
+    n_states=len(states)
+    total_actions=int(states.adaptive_interval_actions.sum())
+    coverage=float(states.adaptive_interval_coverage.sum()/max(1,total_actions))
+    false_infeasible=int(states.adaptive_false_infeasible.sum())
+    missed=int(states.adaptive_missed_better_feasible.sum())
+    near_optimal=float(states.adaptive_near_optimal.mean()) if n_states else 0.0
+    call_reduction=float(1-states.adaptive_verified_calls.sum()/max(1,states.full_menu_calls.sum()))
+    recommendation=("candidate_for_guarded_use" if coverage>=1-calibration_alpha and
+        false_infeasible==0 and missed==0 and near_optimal>=.99 and call_reduction>0
+        else "retain_exhaustive_fallback_and_refine_calibration")
+    verdict={"recommendation":recommendation,"test_states":n_states,
+        "test_action_interval_coverage":coverage,"target_interval_coverage":1-calibration_alpha,
+        "false_infeasible_actions":false_infeasible,"missed_better_feasible_actions":missed,
+        "adaptive_near_optimal_fraction":near_optimal,"adaptive_solver_call_reduction":call_reduction,
+        "adaptive_test_time_speedup_vs_full":float(states.full_solver_s.sum()/
+            max(1e-12,states.adaptive_total_s.sum())),
+        "limitations":["Short multi-stage test, binary rate menu, tested solver and geology support only.",
+            "Pressure interval coverage is empirical and does not prove real-reservoir safety.",
+            "Use exhaustive solver for any checkpoint, action menu, or geology outside this tested scope."]}
+    (out/"adaptive_policy_verdict.json").write_text(json.dumps(verdict,indent=2),encoding="utf-8")
+    print("Adaptive held-out verdict:",json.dumps(verdict,sort_keys=True),flush=True)
+    print("Saved adaptive audit:",out,flush=True)
+    return summary,verdict
