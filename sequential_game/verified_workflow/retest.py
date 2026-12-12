@@ -118,7 +118,9 @@ def nash_sets(masses,peaks,cap,damage,players):
 
 def same_state_case(geo,gid,cohort,operators,wells_per_operator,layout,spec,tr,members,device,
                     stages,shortlist_size,cap,damage,positive_rate,pipe_multiple,batch_size,
-                    adaptive_margins=None,adaptive_support=None):
+                    adaptive_margins=None,adaptive_support=None,
+                    adaptive_solver_budget_fraction=.15,adaptive_min_solver_calls=2,
+                    adaptive_hard_solver_budget_fraction=None):
     solver,seconds,inputs,actions,requests,rates,sites=make_case(
         geo,operators,wells_per_operator,layout,spec,positive_rate,pipe_multiple)
     mass_by_operator=rates*seconds*solver.cfg.rho_co2_kg_m3
@@ -132,11 +134,13 @@ def same_state_case(geo,gid,cohort,operators,wells_per_operator,layout,spec,tr,m
         fields={k:np.repeat(np.asarray(state[k],dtype=np.float32)[None],len(actions),axis=0)
                 for k in tr.STATE_KEYS}
         member_deltas=[tr.predict_delta(m["model"],inputs,m["stats"],m["rate_scale"],
-            device,batch=batch_size,dynamic=fields)[:,0] for m in members]
-        member_peaks=np.stack([(fields["p_pa"]+delta).max(axis=(1,2)) for delta in member_deltas])
+            device,batch=batch_size,dynamic=fields) for m in members]
+        member_peaks=np.stack([(fields["p_pa"]+delta[:,0]).max(axis=(1,2))
+                               for delta in member_deltas])
         ensemble_spread=np.std(member_peaks,axis=0)
-        pressure_delta=np.mean(member_deltas,axis=0)
-        predicted=(fields["p_pa"]+pressure_delta).max(axis=(1,2))
+        mean_delta=np.mean(member_deltas,axis=0,dtype=np.float32)
+        predicted_states=tr._to_states(inputs,mean_delta,dynamic=fields)
+        predicted=predicted_states["p_pa"].max(axis=(1,2))
         order=rank_pressure(predicted,planned_mass,cap,damage)
         inference_s=perf_counter()-inference_start
 
@@ -192,11 +196,20 @@ def same_state_case(geo,gid,cohort,operators,wells_per_operator,layout,spec,tr,m
             mass_map={j:float(planned_mass[j]) for j in range(len(actions))}
             prediction_map={j:float(predicted[j]) for j in range(len(actions))}
             spread_map={j:float(ensemble_spread[j]) for j in range(len(actions))}
-            adaptive=adaptive_decide(order,min(shortlist_size,len(order)),cap,mass_map,
+            is_ood=outside_calibration_support(geo,cohort,adaptive_support)
+            bounds_used=(not is_ood and np.isfinite(adaptive_margins[cohort].q_below)
+                         and np.isfinite(adaptive_margins[cohort].q_above))
+            solver_budget=min(len(actions),max(adaptive_min_solver_calls,
+                int(np.ceil(adaptive_solver_budget_fraction*len(actions)))))
+            hard_budget=(None if adaptive_hard_solver_budget_fraction is None else
+                min(len(actions),max(adaptive_min_solver_calls,
+                    int(np.ceil(adaptive_hard_solver_budget_fraction*len(actions))))))
+            adaptive=adaptive_decide(order,1,cap,mass_map,
                 prediction_map,spread_map,adaptive_margins[cohort],
                 lambda j:full_data[j][1],
-                force_full=outside_calibration_support(geo,cohort,adaptive_support),
-                force_full_reason="geology_outside_validation_support")
+                out_of_support=is_ood,max_solver_calls=solver_budget,
+                max_total_solver_calls=hard_budget,
+                damage_per_mpa2=damage)
             adaptive_solver_s=sum(full_data[j][3] for j in adaptive.verified)
             if adaptive.selected is not None and exact is not None:
                 adaptive_gap=(full_data[exact][1].score-full_data[adaptive.selected][1].score)
@@ -235,7 +248,13 @@ def same_state_case(geo,gid,cohort,operators,wells_per_operator,layout,spec,tr,m
                 adaptive_verified_calls=len(adaptive.verified),
                 adaptive_full_menu_calls=len(actions),
                 adaptive_pruned_calls=len(adaptive.pruned),
+                adaptive_first_pass_calls=adaptive.first_pass_calls,
+                adaptive_escalation_calls=len(adaptive.escalated),
                 adaptive_full_menu=adaptive.full_menu,
+                adaptive_certified=adaptive.certified,
+                adaptive_budget_exhausted=adaptive.solver_budget_exhausted,
+                adaptive_unresolved_actions=len(adaptive.unresolved),
+                adaptive_zero_solver_calls=len(adaptive.verified)==0,
                 adaptive_reason=adaptive.reason,
                 adaptive_solver_s=adaptive_solver_s,
                 adaptive_total_s=inference_s+adaptive_solver_s,
@@ -244,13 +263,13 @@ def same_state_case(geo,gid,cohort,operators,wells_per_operator,layout,spec,tr,m
                 adaptive_interval_coverage=sum(lower_map[j]<=true[j]<=upper_map[j]
                     for j in range(len(actions))),
                 adaptive_interval_actions=len(actions),
-                adaptive_false_infeasible=sum(lower_map[j]>cap and true[j]<=cap
+                adaptive_bounds_used=bounds_used,
+                adaptive_calibrated_actions=len(actions) if bounds_used else 0,
+                adaptive_false_infeasible=sum(bounds_used and lower_map[j]>cap and true[j]<=cap
                     for j in range(len(actions))),
                 adaptive_missed_better_feasible=sum(
                     true[j]<=cap and (adaptive_choice is None or
-                    (full_data[j][1].score>full_data[adaptive_choice][1].score+1e-7) or
-                    (abs(full_data[j][1].score-full_data[adaptive_choice][1].score)<=1e-7 and
-                     true[j]<full_data[adaptive_choice][1].peak_pa-1.0))
+                    full_data[j][1].score>full_data[adaptive_choice][1].score+1e-7)
                     for j in range(len(actions))),
                 adaptive_triggers={name:sum(name in str(reason).split("|")
                     for _action,reason in adaptive.trigger_by_action)
@@ -265,6 +284,7 @@ def same_state_case(geo,gid,cohort,operators,wells_per_operator,layout,spec,tr,m
                 neural_peak_mpa=predicted[j]/1e6,ensemble_spread_mpa=ensemble_spread[j]/1e6,
                 solver_mass_kg=amount[j],solver_seconds=full_data[j][3],in_shortlist=j in proposal.shortlist,
                 adaptive_checked=(adaptive is not None and j in adaptive.verified),
+                adaptive_bounds_used=(adaptive is not None and bounds_used),
                 adaptive_trigger=(dict(adaptive.trigger_by_action).get(j) if adaptive is not None else None),
                 adaptive_pressure_lower_mpa=(dict(adaptive.pressure_lower_pa).get(j, np.nan)/1e6
                     if adaptive is not None else np.nan),
@@ -272,12 +292,17 @@ def same_state_case(geo,gid,cohort,operators,wells_per_operator,layout,spec,tr,m
                     if adaptive is not None else np.nan),
                 solver_pure=j in pure,solver_cap_nash=j in gne,
                 surrogate_pure=j in pred_pure,surrogate_cap_nash=j in pred_gne))
-        if chosen is None:
+        if chosen is None or (adaptive is not None and adaptive.selected is None):
             break
         # When adaptive margins are supplied, propagate the action selected by
         # the adaptive policy so later stages follow its own reachable path.
-        state=(full_data[adaptive.selected][0] if adaptive is not None and adaptive.selected is not None
-               else fast_data[chosen][0])
+        if adaptive is not None and adaptive.selected is not None:
+            if adaptive.selected in adaptive.verified:
+                state=full_data[adaptive.selected][0]
+            else:
+                state={k:v[adaptive.selected].copy() for k,v in predicted_states.items()}
+        else:
+            state=fast_data[chosen][0]
     return records,menus,sites
 
 
@@ -306,13 +331,19 @@ def run(data_dir,out,config,tr,members,device,cohorts=("friendly","challenging",
         per_cohort=1,operators=(2,4,8),well_counts=(1,2),layouts=("spread","clustered"),
         max_wells=8,stages=2,shortlist_size=3,cap=5e6,damage=1.,positive_rate=.5,
         pipe_multiple=2.,batch_size=32,exclude=DEFAULT_TEST_EXCLUSIONS,
-        split="test",adaptive_margins=None,adaptive_support=None):
+        split="test",adaptive_margins=None,adaptive_support=None,
+        adaptive_solver_budget_fraction=.15,adaptive_min_solver_calls=2,
+        adaptive_hard_solver_budget_fraction=None):
     if per_cohort<1 or not 1<=stages<=6 or not 0<positive_rate<=1 or pipe_multiple<=0 or batch_size<1:
         raise ValueError("Invalid sampling, horizon, rate, capacity, or batch size")
     if any(n not in (2,4,8) for n in operators) or any(n<1 for n in well_counts):
         raise ValueError("Use 2, 4, or 8 operators and positive well counts")
     if shortlist_size<1:
         raise ValueError("Use a positive shortlist size")
+    if (not 0 < adaptive_solver_budget_fraction <= 1 or adaptive_min_solver_calls < 1
+            or (adaptive_hard_solver_budget_fraction is not None and
+                not adaptive_solver_budget_fraction <= adaptive_hard_solver_budget_fraction <= 1)):
+        raise ValueError("Invalid adaptive first-pass or hard total solver-call budget")
     spec=settings(config)
     out.mkdir(parents=True,exist_ok=True)
     tick=perf_counter()
@@ -331,6 +362,10 @@ def run(data_dir,out,config,tr,members,device,cohorts=("friendly","challenging",
                   nash="finite one-stage private payoffs including allocated pressure damage",
                   adaptive_solver_policy=adaptive_margins is not None,
                   geology_support_guard=adaptive_support is not None,
+                  adaptive_solver_budget_fraction=adaptive_solver_budget_fraction,
+                  adaptive_min_solver_calls=adaptive_min_solver_calls,
+                  adaptive_hard_solver_budget_fraction=adaptive_hard_solver_budget_fraction,
+                  adaptive_escalation="verify only unresolved payoff-relevant actions; stop when certified",
                   scope="same settings and geography, oracle on verified policy states, binary requested rates")
     (out/"scenario.json").write_text(json.dumps(metadata,indent=2),encoding="utf-8")
     print(f"{len(sampled)*len(grid)} matched layout cases, up to {count_plan} full-menu solver calls",flush=True)
@@ -339,7 +374,10 @@ def run(data_dir,out,config,tr,members,device,cohorts=("friendly","challenging",
             try:
                 case,menu,sites=same_state_case(geo,gid,cohort,n,w,layout,spec,tr,members,device,
                         stages,shortlist_size,cap,damage,positive_rate,pipe_multiple,batch_size,
-                        adaptive_margins=adaptive_margins,adaptive_support=adaptive_support)
+                        adaptive_margins=adaptive_margins,adaptive_support=adaptive_support,
+                        adaptive_solver_budget_fraction=adaptive_solver_budget_fraction,
+                        adaptive_min_solver_calls=adaptive_min_solver_calls,
+                        adaptive_hard_solver_budget_fraction=adaptive_hard_solver_budget_fraction)
             except (FloatingPointError,RuntimeError) as error:
                 failures.append(dict(cohort=cohort,geology=gid,operators=n,wells_per_operator=w,
                                      layout=layout,error=str(error)))
@@ -382,6 +420,12 @@ def run(data_dir,out,config,tr,members,device,cohorts=("friendly","challenging",
             adaptive_full_menus=("adaptive_full_menu","sum"),
             adaptive_verified_calls=("adaptive_verified_calls","sum"),
             adaptive_pruned_calls=("adaptive_pruned_calls","sum"),
+            adaptive_first_pass_calls=("adaptive_first_pass_calls","sum"),
+            adaptive_escalation_calls=("adaptive_escalation_calls","sum"),
+            adaptive_certified_states=("adaptive_certified","sum"),
+            adaptive_hard_budget_exhausted_states=("adaptive_budget_exhausted","sum"),
+            adaptive_zero_solver_states=("adaptive_zero_solver_calls","sum"),
+            adaptive_unresolved_actions=("adaptive_unresolved_actions","sum"),
             adaptive_regret_mean=("adaptive_regret","mean"),
             adaptive_solver_s=("adaptive_solver_s","sum"),
             adaptive_total_s=("adaptive_total_s","sum"),
@@ -493,7 +537,8 @@ def run_adaptive_solver_audit(data_dir,out,config,tr,members,device,
         calibration_alpha=.10,minimum_calibration_geologies=9,
         operators=(2,4,8),well_counts=(1,2),layouts=("spread","clustered"),
         max_wells=8,stages=2,shortlist_size=3,cap=5e6,damage=1.,positive_rate=.5,
-        pipe_multiple=2.,batch_size=32):
+        pipe_multiple=2.,batch_size=32,adaptive_solver_budget_fraction=.15,
+        adaptive_min_solver_calls=2,adaptive_hard_solver_budget_fraction=None):
     """Calibrate on validation geologies, then test one frozen policy on held-out cases."""
     out.mkdir(parents=True,exist_ok=True)
     calibration_out=out/"validation_calibration"
@@ -542,6 +587,10 @@ def run_adaptive_solver_audit(data_dir,out,config,tr,members,device,
         "minimum_calibration_geologies":minimum_calibration_geologies,
         "geologies_per_cohort":{c:m.calibration_geologies for c,m in margins.items()},
         "pressure_margins":margin_json,"geology_descriptor_bounds":support,
+        "adaptive_solver_policy":{"first_pass_budget_fraction":adaptive_solver_budget_fraction,
+            "minimum_first_pass_calls":adaptive_min_solver_calls,
+            "hard_total_budget_fraction":adaptive_hard_solver_budget_fraction,
+            "escalation":"only unresolved actions whose possible payoff can change the selected decision"},
         "scope":"N=8, one well per operator, spread layout; two-stage baseline-reachable trajectories",
         "warning":"Empirical geology-level calibration. It is not a formal physical safety guarantee."}
     (out/"adaptive_calibration.json").write_text(json.dumps(calibration_report,indent=2),encoding="utf-8")
@@ -567,7 +616,10 @@ def run_adaptive_solver_audit(data_dir,out,config,tr,members,device,
         per_cohort=test_geologies_per_cohort,operators=operators,well_counts=well_counts,
         layouts=layouts,max_wells=max_wells,stages=stages,shortlist_size=shortlist_size,
         cap=cap,damage=damage,positive_rate=positive_rate,pipe_multiple=pipe_multiple,
-        batch_size=batch_size,split="test",adaptive_margins=margins,adaptive_support=support)
+        batch_size=batch_size,split="test",adaptive_margins=margins,adaptive_support=support,
+        adaptive_solver_budget_fraction=adaptive_solver_budget_fraction,
+        adaptive_min_solver_calls=adaptive_min_solver_calls,
+        adaptive_hard_solver_budget_fraction=adaptive_hard_solver_budget_fraction)
     calibration_meta=cal_meta
     test_meta=json.loads((test_out/"scenario.json").read_text(encoding="utf-8"))
     cal_ids={(str(c),int(g)) for c,g in calibration_meta["cohort_geology"]}
@@ -588,20 +640,27 @@ def run_adaptive_solver_audit(data_dir,out,config,tr,members,device,
     action_rows=pd.concat([pd.read_csv(path) for path in menu_files],ignore_index=True)
     coverage_rows=[]
     for cohort,frame in action_rows.groupby("cohort"):
+        used=frame.adaptive_bounds_used.fillna(False).astype(bool)
         within=(frame.adaptive_pressure_lower_mpa<=frame.solver_peak_mpa)&(
                  frame.solver_peak_mpa<=frame.adaptive_pressure_upper_mpa)
         false_infeasible=(frame.adaptive_pressure_lower_mpa>cap/1e6)&(
-                           frame.solver_peak_mpa<=cap/1e6)
-        forced=frame.adaptive_trigger.fillna("").str.startswith(
-            "forced_full_solver:geology_outside_validation_support")
+                           frame.solver_peak_mpa<=cap/1e6)&used
+        ood=frame.adaptive_trigger.fillna("").str.contains("out_of_support",regex=False)
         geology_coverage=[]
         for _gid,geo_frame in frame.groupby("geology"):
+            geo_used=geo_frame.adaptive_bounds_used.fillna(False).astype(bool)
+            if not geo_used.any():
+                continue
             geo_within=(geo_frame.adaptive_pressure_lower_mpa<=geo_frame.solver_peak_mpa)&(
                         geo_frame.solver_peak_mpa<=geo_frame.adaptive_pressure_upper_mpa)
-            geology_coverage.append(bool(geo_within.all()))
-        coverage_rows.append(dict(cohort=cohort,geologies=len(geology_coverage),actions=len(frame),
-            interval_coverage=float(within.mean()),fully_covered_geology_fraction=float(np.mean(geology_coverage)),
-            false_infeasible=int(false_infeasible.sum()),ood_forced_full_actions=int(forced.sum())))
+            geology_coverage.append(bool(geo_within[geo_used].all()))
+        coverage_rows.append(dict(cohort=cohort,geologies=frame.geology.nunique(),
+            supported_geologies=len(geology_coverage),actions=len(frame),
+            interval_coverage_all=float(within.mean()),
+            supported_interval_coverage=(float(within[used].mean()) if used.any() else np.nan),
+            fully_covered_supported_geology_fraction=(
+                float(np.mean(geology_coverage)) if geology_coverage else 0.0),
+            false_infeasible=int(false_infeasible.sum()),out_of_support_action_rows=int(ood.sum())))
     cohort_coverage=pd.DataFrame(coverage_rows)
     cohort_coverage.to_csv(out/"adaptive_test_coverage_by_cohort.csv",index=False)
     trigger_rows=[]
@@ -614,22 +673,33 @@ def run_adaptive_solver_audit(data_dir,out,config,tr,members,device,
                             for name,count in sorted(counts.items()))
     pd.DataFrame(trigger_rows).to_csv(out/"adaptive_trigger_counts.csv",index=False)
     n_states=len(states)
-    total_actions=int(states.adaptive_interval_actions.sum())
-    action_coverage=float(states.adaptive_interval_coverage.sum()/max(1,total_actions))
+    bounds_rows=action_rows.adaptive_bounds_used.fillna(False).astype(bool)
+    within=(action_rows.adaptive_pressure_lower_mpa<=action_rows.solver_peak_mpa)&(
+            action_rows.solver_peak_mpa<=action_rows.adaptive_pressure_upper_mpa)
+    action_coverage=float(within[bounds_rows].mean()) if bounds_rows.any() else 0.0
     geology_coverage=[]
     for _key,frame in action_rows.groupby(["cohort","geology"]):
+        used=frame.adaptive_bounds_used.fillna(False).astype(bool)
+        if not used.any():
+            continue
         within=(frame.adaptive_pressure_lower_mpa<=frame.solver_peak_mpa)&(
                 frame.solver_peak_mpa<=frame.adaptive_pressure_upper_mpa)
-        geology_coverage.append(bool(within.all()))
+        geology_coverage.append(bool(within[used].all()))
     coverage=float(np.mean(geology_coverage)) if geology_coverage else 0.0
-    minimum_cohort_coverage=float(cohort_coverage.fully_covered_geology_fraction.min())
+    minimum_cohort_coverage=float(cohort_coverage.fully_covered_supported_geology_fraction.min())
     false_infeasible=int(states.adaptive_false_infeasible.sum())
     missed=int(states.adaptive_missed_better_feasible.sum())
     near_optimal=float(states.adaptive_near_optimal.mean()) if n_states else 0.0
     call_reduction=float(1-states.adaptive_verified_calls.sum()/max(1,states.full_menu_calls.sum()))
+    certified_fraction=float(states.adaptive_certified.mean()) if n_states else 0.0
+    budget_exhausted=int(states.adaptive_budget_exhausted.sum())
+    zero_solver_fraction=float(states.adaptive_zero_solver_calls.mean()) if n_states else 0.0
+    escalation_fraction=float((states.adaptive_escalation_calls>0).mean()) if n_states else 0.0
+    out_of_support_fraction=float((~states.adaptive_bounds_used.astype(bool)).mean()) if n_states else 0.0
     recommendation=("candidate_for_guarded_use" if coverage>=1-calibration_alpha and
         minimum_cohort_coverage>=1-calibration_alpha and
-        false_infeasible==0 and missed==0 and near_optimal>=.99 and call_reduction>0
+        false_infeasible==0 and missed==0 and near_optimal>=.99 and
+        call_reduction>=.30 and certified_fraction>=.99 and budget_exhausted==0
         else "retain_exhaustive_fallback_and_refine_calibration")
     verdict={"recommendation":recommendation,"test_states":n_states,
         "requested_test_geologies_per_cohort":requested_test_geologies,
@@ -642,6 +712,14 @@ def run_adaptive_solver_audit(data_dir,out,config,tr,members,device,
         "false_infeasible_actions":false_infeasible,"missed_better_feasible_actions":missed,
         "adaptive_exact_action_match_fraction":float(states.adaptive_exact_match.mean()) if n_states else 0.0,
         "adaptive_near_optimal_fraction":near_optimal,"adaptive_solver_call_reduction":call_reduction,
+        "adaptive_certified_state_fraction":certified_fraction,
+        "adaptive_hard_budget_exhausted_states":budget_exhausted,
+        "adaptive_zero_solver_state_fraction":zero_solver_fraction,
+        "adaptive_escalation_state_fraction":escalation_fraction,
+        "adaptive_out_of_support_or_uncalibrated_state_fraction":out_of_support_fraction,
+        "adaptive_mean_solver_actions_per_state":float(states.adaptive_verified_calls.mean()) if n_states else 0.0,
+        "adaptive_first_pass_calls":int(states.adaptive_first_pass_calls.sum()),
+        "adaptive_escalation_calls":int(states.adaptive_escalation_calls.sum()),
         "adaptive_test_time_speedup_vs_full":float(states.full_solver_s.sum()/
             max(1e-12,states.adaptive_total_s.sum())),
         "limitations":["Short multi-stage test, binary rate menu, tested solver and geology support only.",

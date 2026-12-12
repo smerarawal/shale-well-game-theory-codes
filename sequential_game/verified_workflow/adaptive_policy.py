@@ -1,11 +1,13 @@
-"""Conformal pressure intervals and adaptive full-solver verification.
+"""Surrogate-first pressure bounds with selective solver verification.
 
-The policy always verifies an initial surrogate-ranked shortlist. It then asks
-the full solver to evaluate every remaining action whose calibrated pressure
-interval could be feasible and whose best possible objective could change the
-decision. A finite calibration set is empirical evidence, not a safety proof;
-deployment should retain an exhaustive fallback when calibration is missing or
-held-out coverage is inadequate.
+Clear actions can be accepted from validation-calibrated bounds without a
+solver call. Uncertain actions are checked one at a time, in order of their
+best possible payoff. A small first-pass budget limits routine calls; when
+that budget is reached, only still decision-relevant actions are escalated
+until the decision is resolved. An optional hard total budget returns an
+explicit uncertified result rather than accepting an unverified choice.
+
+Calibration is empirical evidence, not a physical safety guarantee.
 """
 from dataclasses import dataclass
 from math import ceil, isfinite
@@ -36,6 +38,11 @@ class AdaptiveDecision:
     trigger_by_action: tuple[tuple[int, str], ...]
     full_menu: bool
     reason: str
+    certified: bool
+    solver_budget_exhausted: bool
+    unresolved: tuple[int, ...]
+    escalated: tuple[int, ...]
+    first_pass_calls: int
 
 
 def _finite_sample_quantile(values: list[float], alpha: float) -> float:
@@ -118,21 +125,41 @@ def adaptive_decide(
     *,
     force_full: bool = False,
     force_full_reason: str = "uncalibrated_or_out_of_support",
+    out_of_support: bool = False,
+    max_solver_calls: int | None = None,
+    max_total_solver_calls: int | None = None,
+    damage_per_mpa2: float = 1.0,
     objective_tolerance_kg: float = 1e-7,
-    pressure_tolerance_pa: float = 1.0,
 ) -> AdaptiveDecision:
-    """Verify only actions that could change feasibility or the selected action.
+    """Use the surrogate by default; verify only decision-critical candidates.
 
-    Among feasible actions the policy maximizes solver score, then minimizes
-    true peak pressure, then action ID. The calibrated lower pressure bound is
-    used to rule out feasibility; the upper objective bound is the known
-    injected mass because the current payoff never rewards above-cap pressure.
+    A solver-free decision is allowed when calibrated pressure bounds show the
+    leading action is feasible and no other action can exceed its payoff. If
+    that check is inconclusive, the policy verifies candidates in descending
+    order of their possible payoff. ``max_solver_calls`` is the normal first-
+    pass budget. If the decision is still uncertain after that pass, only the
+    remaining actions that could change the result are escalated and checked.
+    ``max_total_solver_calls`` is an optional hard stop; if it is reached, the
+    result is explicitly uncertified and must not be acted on.
+
+    ``certified`` refers to the supplied empirical bounds and payoff model. It
+    is not a physical safety guarantee. Pressure-only tie-breaks between
+    equal-payoff actions remain surrogate-ranked unless an action is checked.
     """
     ranked = tuple(int(x) for x in order)
     if not ranked or len(set(ranked)) != len(ranked):
         raise ValueError("Provide distinct ranked action IDs")
     if not 1 <= initial_k <= len(ranked) or not isfinite(cap_pa):
         raise ValueError("Invalid initial shortlist or pressure cap")
+    if max_solver_calls is not None and max_solver_calls < 1:
+        raise ValueError("max_solver_calls must be positive")
+    if max_total_solver_calls is not None and max_total_solver_calls < 1:
+        raise ValueError("max_total_solver_calls must be positive")
+    if (max_solver_calls is not None and max_total_solver_calls is not None
+            and max_total_solver_calls < max_solver_calls):
+        raise ValueError("The total solver-call limit cannot be below the first-pass budget")
+    if not isfinite(damage_per_mpa2) or damage_per_mpa2 < 0:
+        raise ValueError("damage_per_mpa2 must be finite and nonnegative")
     for action in ranked:
         if action not in masses_kg or action not in predicted_peak_pa or action not in ensemble_spread_pa:
             raise ValueError(f"Missing action prediction or mass for {action}")
@@ -140,19 +167,21 @@ def adaptive_decide(
                 float(ensemble_spread_pa[action]))
         if not all(isfinite(v) for v in vals) or vals[2] < 0:
             raise ValueError(f"Invalid action prediction for {action}")
-    if margins.q_below < 0 or margins.q_above < 0:
+    if (margins.q_below < 0 or margins.q_above < 0
+            or margins.q_below != margins.q_below or margins.q_above != margins.q_above
+            or not isfinite(margins.spread_floor_pa) or margins.spread_floor_pa <= 0):
         raise ValueError("Conformal multipliers must be nonnegative")
 
     width_scale = {a: max(float(ensemble_spread_pa[a]), margins.spread_floor_pa) for a in ranked}
     lower = {a: float(predicted_peak_pa[a]) - margins.q_below * width_scale[a] for a in ranked}
     upper = {a: float(predicted_peak_pa[a]) + margins.q_above * width_scale[a] for a in ranked}
-    uncalibrated = not (isfinite(margins.q_below) and isfinite(margins.q_above))
-    if uncalibrated:
-        force_full = True
-        force_full_reason = "insufficient_finite_sample_calibration"
+    calibrated = (isfinite(margins.q_below) and isfinite(margins.q_above)
+                  and not out_of_support)
     outcomes: dict[int, object] = {}
-    trigger: dict[int, str] = {a: "initial_surrogate_shortlist" for a in ranked[:initial_k]}
+    trigger: dict[int, str] = ({a:"out_of_support_action_pending_selective_check" for a in ranked}
+                              if out_of_support else {})
     pruned: dict[int, str] = {}
+    rank_pos = {a: i for i, a in enumerate(ranked)}
 
     def verify_one(action: int, why: str) -> None:
         outcome = verify(action)
@@ -161,81 +190,172 @@ def adaptive_decide(
         if not isfinite(peak) or not isfinite(score):
             raise ValueError(f"Non-finite solver outcome for action {action}")
         outcomes[action] = outcome
-        tags=[why]
-        if lower[action] <= cap_pa <= upper[action]:
+        tags = [why]
+        if out_of_support:
+            tags.append("out_of_support_targeted_solver_check")
+        if calibrated and lower[action] <= cap_pa <= upper[action]:
             tags.append("calibrated_pressure_interval_overlaps_cap")
-        if float(ensemble_spread_pa[action]) > margins.spread_floor_pa and (
+        if calibrated and float(ensemble_spread_pa[action]) > margins.spread_floor_pa and (
                 margins.q_below > 0 or margins.q_above > 0):
             tags.append("ensemble_disagreement_widens_interval")
         trigger[action] = "|".join(tags)
 
-    for action in ranked[:initial_k]:
-        verify_one(action, "initial_surrogate_shortlist")
-
     if force_full:
-        for action in ranked[initial_k:]:
+        for action in ranked:
             verify_one(action, "forced_full_solver:" + force_full_reason)
-        feasible = tuple(a for a, result in outcomes.items() if float(result.peak_pa) <= cap_pa)
-        rejected = tuple(a for a, result in outcomes.items() if float(result.peak_pa) > cap_pa)
-        selected = max(feasible, key=lambda a:(float(outcomes[a].score),
-                                               -float(outcomes[a].peak_pa), -a)) if feasible else None
-        return AdaptiveDecision(selected, ranked[:initial_k], ranked, feasible, rejected, (),
-            tuple((a, lower[a]) for a in ranked), tuple((a, upper[a]) for a in ranked),
-            tuple((a, "forced_full_solver:" + force_full_reason) for a in ranked), True,
-            "forced_full_solver:" + force_full_reason)
+        selected = max((a for a in outcomes if outcomes[a].peak_pa <= cap_pa),
+                       key=lambda a:(float(outcomes[a].score),
+                                     -float(outcomes[a].peak_pa), -a), default=None)
+        return _adaptive_result(ranked, initial_k, outcomes, trigger, pruned,
+            lower, upper, cap_pa, selected, True, "forced_full_solver:" + force_full_reason,
+            False, (), (), len(ranked), len(ranked))
 
-    remaining = [a for a in ranked if a not in outcomes]
-    while remaining:
+    # A clear, supported winner needs no exact-solver call. Equal feasible
+    # payoff profiles are treated as economically equivalent; their pressure
+    # tie-break remains the surrogate's responsibility.
+    if calibrated:
+        possible = [a for a in ranked if lower[a] <= cap_pa]
+        if not possible:
+            for action in ranked:
+                pruned[action] = "calibrated_pressure_lower_bound_above_cap"
+            return _adaptive_result(ranked, initial_k, outcomes, trigger, pruned,
+                lower, upper, cap_pa, None, True, "surrogate_only_no_feasible_interval",
+                False, (), (), 0, 0)
+        safe = [a for a in possible if upper[a] <= cap_pa]
+        if safe:
+            candidate = max(safe, key=lambda a:(float(masses_kg[a]),
+                             -float(predicted_peak_pa[a]), -rank_pos[a]))
+            candidate_score = float(masses_kg[candidate])
+            contenders = [a for a in possible if a != candidate and
+                _utility_upper(masses_kg[a], lower[a], cap_pa, damage_per_mpa2)
+                > candidate_score + objective_tolerance_kg]
+            if not contenders:
+                trigger[candidate] = "surrogate_only_clear_pressure_and_payoff_bounds"
+                for action in ranked:
+                    if action != candidate:
+                        pruned[action] = ("calibrated_pressure_lower_bound_above_cap"
+                            if lower[action] > cap_pa else "payoff_upper_bound_dominated_or_tied")
+                return _adaptive_result(ranked, initial_k, outcomes, trigger, pruned,
+                    lower, upper, cap_pa, candidate, True, "surrogate_only_clear_decision",
+                    False, (), (), 0, 0)
+
+    first_pass_budget = (len(ranked) if max_solver_calls is None
+                         else min(len(ranked), max_solver_calls))
+    total_budget = (len(ranked) if max_total_solver_calls is None
+                    else min(len(ranked), max_total_solver_calls))
+    unresolved: list[int] = []
+    escalated: list[int] = []
+    certified = False
+    budget_exhausted = False
+    escalation_started = False
+    reason = "adaptive_certified_best_feasible"
+
+    while True:
+        remaining = [a for a in ranked if a not in outcomes and a not in pruned]
         feasible = [a for a, result in outcomes.items() if float(result.peak_pa) <= cap_pa]
-        incumbent = max(feasible, key=lambda a: (float(outcomes[a].score),
-                                                   -float(outcomes[a].peak_pa), -a)) if feasible else None
-        candidates: list[tuple[int, str]] = []
-        for action in remaining:
-            if lower[action] > cap_pa:
-                pruned[action] = "pressure_lower_bound_above_cap"
-                continue
-            if incumbent is None:
-                candidates.append((action, "no_verified_feasible_action"))
-                continue
+        incumbent = max(feasible, key=lambda a:(float(outcomes[a].score),
+                        -float(outcomes[a].peak_pa), -a), default=None)
+
+        if calibrated:
+            for action in list(remaining):
+                if lower[action] > cap_pa:
+                    pruned[action] = "calibrated_pressure_lower_bound_above_cap"
+            remaining = [a for a in remaining if a not in pruned]
+
+        if incumbent is None:
+            candidates = remaining
+            candidate_reason = "no_verified_feasible_action"
+        else:
             incumbent_score = float(outcomes[incumbent].score)
-            mass_upper = float(masses_kg[action])
-            if mass_upper > incumbent_score + objective_tolerance_kg:
-                candidates.append((action, "possible_higher_feasible_objective"))
-            elif (abs(mass_upper - incumbent_score) <= objective_tolerance_kg
-                  and lower[action] < float(outcomes[incumbent].peak_pa) - pressure_tolerance_pa):
-                candidates.append((action, "possible_lower_pressure_tiebreak"))
+            if calibrated:
+                upper_score = {a:_utility_upper(masses_kg[a], lower[a], cap_pa,
+                                                damage_per_mpa2) for a in remaining}
             else:
-                pruned[action] = "objective_and_pressure_tiebreak_dominated"
+                # Outside support or without finite calibration, mass is the
+                # only safe upper bound on payoff for an unchecked action.
+                upper_score = {a:float(masses_kg[a]) for a in remaining}
+            candidates = [a for a in remaining
+                          if upper_score[a] > incumbent_score + objective_tolerance_kg]
+            for action in remaining:
+                if action not in candidates:
+                    pruned[action] = "payoff_upper_bound_dominated_or_tied"
+            candidate_reason = "possible_payoff_improvement"
+
         if not candidates:
+            certified = True
+            reason = ("adaptive_certified_best_feasible" if incumbent is not None
+                      else "adaptive_certified_no_feasible_action")
             break
-        # Try the highest-throughput potentially feasible actions first; for
-        # ties, favor lower predicted pressure, then the original rank.
-        rank_pos = {a: i for i, a in enumerate(ranked)}
-        action, why = min(candidates, key=lambda pair:(-float(masses_kg[pair[0]]),
-                    float(predicted_peak_pa[pair[0]]), rank_pos[pair[0]]))
+        if len(outcomes) >= total_budget:
+            unresolved = candidates
+            budget_exhausted = True
+            certified = False
+            reason = "hard_solver_budget_exhausted_uncertified"
+            break
+
+        if len(outcomes) >= first_pass_budget:
+            escalation_started = True
+
+        if incumbent is None:
+            if calibrated:
+                action = max(candidates, key=lambda a:(
+                    _utility_upper(masses_kg[a], lower[a], cap_pa, damage_per_mpa2),
+                    -float(predicted_peak_pa[a]), -rank_pos[a]))
+            else:
+                action = max(candidates, key=lambda a:(float(masses_kg[a]),
+                    -float(predicted_peak_pa[a]), -rank_pos[a]))
+        else:
+            action = max(candidates, key=lambda a:(upper_score[a],
+                -float(predicted_peak_pa[a]), -rank_pos[a]))
+        why = candidate_reason
+        if escalation_started:
+            why = "uncertainty_escalation_after_first_pass_budget"
+            escalated.append(action)
+        if not calibrated:
+            why = ("out_of_support_uncertainty_escalation" if escalation_started and out_of_support
+                   else "uncalibrated_uncertainty_escalation" if escalation_started
+                   else "out_of_support_progressive_check" if out_of_support
+                   else "uncalibrated_progressive_check")
         verify_one(action, why)
-        remaining.remove(action)
 
     feasible = tuple(a for a, result in outcomes.items() if float(result.peak_pa) <= cap_pa)
-    rejected = tuple(a for a, result in outcomes.items() if float(result.peak_pa) > cap_pa)
-    if feasible:
-        selected = max(feasible, key=lambda a:(float(outcomes[a].score),
-                                               -float(outcomes[a].peak_pa), -a))
-        reason = "adaptive_certified_best_feasible"
-    else:
-        selected = None
-        reason = "adaptive_certified_no_feasible_action"
+    selected = (max(feasible, key=lambda a:(float(outcomes[a].score),
+                    -float(outcomes[a].peak_pa), -a), default=None)
+                if certified else None)
+    return _adaptive_result(ranked, initial_k, outcomes, trigger, pruned,
+        lower, upper, cap_pa, selected, certified, reason, budget_exhausted, unresolved,
+        escalated, min(len(outcomes), first_pass_budget), first_pass_budget)
+
+
+def _utility_upper(mass: float, pressure_lower_pa: float, cap_pa: float,
+                   damage_per_mpa2: float) -> float:
+    """Best possible payoff when pressure is bounded below by ``pressure_lower_pa``."""
+    if pressure_lower_pa > cap_pa:
+        return float("-inf")
+    damage = damage_per_mpa2 * (max(pressure_lower_pa-cap_pa, 0.0) / 1e6) ** 2
+    return float(mass) - damage
+
+
+def _adaptive_result(ranked, initial_k, outcomes, trigger, pruned, lower, upper, cap_pa,
+                     selected, certified, reason, budget_exhausted, unresolved,
+                     escalated, first_pass_calls, first_pass_budget):
+    feasible = tuple(a for a in ranked if a in outcomes and
+                     float(outcomes[a].peak_pa) <= cap_pa)
     verified = tuple(a for a in ranked if a in outcomes)
+    final_triggers=[]
+    for action in ranked:
+        value=trigger.get(action, pruned.get(action,
+            "uncertified_solver_budget_remaining" if action in unresolved else "not_needed"))
+        final_triggers.append((action,value))
+    rejected=tuple(a for a in verified if a not in feasible)
     return AdaptiveDecision(
-        selected=selected,
-        initial_shortlist=ranked[:initial_k],
-        verified=verified,
-        feasible=feasible,
-        rejected=rejected,
+        selected=selected, initial_shortlist=ranked[:initial_k], verified=verified,
+        feasible=feasible, rejected=rejected,
         pruned=tuple(a for a in ranked if a in pruned),
-        pressure_lower_pa=tuple((a, lower[a]) for a in ranked),
-        pressure_upper_pa=tuple((a, upper[a]) for a in ranked),
-        trigger_by_action=tuple((a, trigger.get(a, pruned.get(a, "unresolved"))) for a in ranked),
-        full_menu=len(verified) == len(ranked),
-        reason=reason,
-    )
+        pressure_lower_pa=tuple((a,lower[a]) for a in ranked),
+        pressure_upper_pa=tuple((a,upper[a]) for a in ranked),
+        trigger_by_action=tuple(final_triggers),
+        full_menu=len(verified)==len(ranked), reason=reason,
+        certified=certified, solver_budget_exhausted=budget_exhausted,
+        unresolved=tuple(unresolved), escalated=tuple(escalated),
+        first_pass_calls=min(first_pass_calls, first_pass_budget))

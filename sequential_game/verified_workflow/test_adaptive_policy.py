@@ -41,6 +41,19 @@ class AdaptivePolicyTests(unittest.TestCase):
                       dict(result.trigger_by_action)[1])
         self.assertIn(2, result.pruned)
 
+    def test_clear_supported_winner_uses_surrogate_without_solver(self):
+        calls = []
+        result = adaptive_decide([0, 1, 2], 1, 5e6,
+            {0: 10.0, 1: 8.0, 2: 3.0},
+            {0: 2e6, 1: 2.5e6, 2: 1e6},
+            {0: 0.0, 1: 0.0, 2: 0.0}, self.margins,
+            lambda action: (calls.append(action) or SolverOutcome(1e6, 1.0)))
+        self.assertEqual(calls, [])
+        self.assertEqual(result.selected, 0)
+        self.assertTrue(result.certified)
+        self.assertEqual(result.verified, ())
+        self.assertEqual(result.reason, "surrogate_only_clear_decision")
+
     def test_possible_safe_action_is_checked_when_shortlist_has_no_feasible(self):
         outcomes = {0: SolverOutcome(5.2e6, 9.0),
                     1: SolverOutcome(4.8e6, 8.0),
@@ -52,22 +65,59 @@ class AdaptivePolicyTests(unittest.TestCase):
             {0: 0.0, 1: 200_000.0, 2: 0.0}, self.margins,
             lambda action: (calls.append(action) or outcomes[action]))
         self.assertEqual(result.selected, 1)
-        self.assertEqual(set(calls), {0, 1})
+        self.assertEqual(calls, [1])
+        self.assertIn(0, result.pruned)
         self.assertIn(2, result.pruned)
 
-    def test_out_of_domain_forces_full_menu(self):
-        outcomes = {i: SolverOutcome((i + 1) * 1e6, float(i)) for i in range(4)}
+    def test_out_of_domain_checks_selectively_then_escalates_only_while_uncertain(self):
+        outcomes = {0: SolverOutcome(6e6, 20.0),
+                    1: SolverOutcome(4e6, 10.0),
+                    2: SolverOutcome(3e6, 2.0),
+                    3: SolverOutcome(2e6, 1.0)}
         calls = []
-        result = adaptive_decide(range(4), 2, 5e6,
-            {i: float(i) for i in outcomes},
-            {i: 1e6 for i in outcomes}, {i: 0.0 for i in outcomes},
+        result = adaptive_decide(range(4), 1, 5e6,
+            {0: 20.0, 1: 10.0, 2: 2.0, 3: 1.0},
+            {0: 1e6, 1: 2e6, 2: 3e6, 3: 4e6},
+            {i: 0.0 for i in outcomes},
             self.margins,
             lambda action: (calls.append(action) or outcomes[action]),
-            force_full=True, force_full_reason="geology_outside_validation_support")
-        self.assertTrue(result.full_menu)
-        self.assertEqual(set(calls), set(outcomes))
-        self.assertTrue(all("forced_full_solver" in reason
-                            for _action, reason in result.trigger_by_action))
+            out_of_support=True, max_solver_calls=1)
+        self.assertEqual(result.selected, 1)
+        self.assertEqual(calls, [0, 1])
+        self.assertEqual(result.escalated, (1,))
+        self.assertTrue(result.certified)
+        self.assertFalse(result.full_menu)
+        self.assertIn("out_of_support", dict(result.trigger_by_action)[0])
+        self.assertIn("uncertainty_escalation", dict(result.trigger_by_action)[1])
+
+    def test_hard_call_limit_returns_uncertified_without_action(self):
+        outcomes = {0: SolverOutcome(6e6, 20.0), 1: SolverOutcome(4e6, 10.0),
+                    2: SolverOutcome(3e6, 2.0), 3: SolverOutcome(2e6, 1.0)}
+        calls = []
+        result = adaptive_decide(range(4), 1, 5e6,
+            {0: 20.0, 1: 10.0, 2: 2.0, 3: 1.0},
+            {0: 1e6, 1: 2e6, 2: 3e6, 3: 4e6},
+            {i: 0.0 for i in outcomes}, self.margins,
+            lambda action: (calls.append(action) or outcomes[action]),
+            out_of_support=True, max_solver_calls=1, max_total_solver_calls=1)
+        self.assertEqual(calls, [0])
+        self.assertIsNone(result.selected)
+        self.assertFalse(result.certified)
+        self.assertTrue(result.solver_budget_exhausted)
+        self.assertEqual(result.unresolved, (1, 2, 3))
+
+    def test_uncertified_incumbent_is_not_returned_as_an_action(self):
+        outcomes = {0: SolverOutcome(4e6, 10.0), 1: SolverOutcome(4e6, 20.0),
+                    2: SolverOutcome(3e6, 2.0)}
+        result = adaptive_decide([0, 1, 2], 1, 5e6,
+            {0: 10.0, 1: 20.0, 2: 2.0},
+            {0: 4e6, 1: 4e6, 2: 3e6},
+            {0: 0.0, 1: 0.0, 2: 0.0}, self.margins,
+            lambda action: outcomes[action], out_of_support=True,
+            max_solver_calls=1, max_total_solver_calls=1)
+        self.assertFalse(result.certified)
+        self.assertIsNone(result.selected)
+        self.assertEqual(result.unresolved, (1,))
 
     def test_small_calibration_fails_closed_to_full_solver(self):
         rows = [dict(cohort="c", geology=g, actual_peak_pa=1e6,
@@ -85,7 +135,7 @@ class AdaptivePolicyTests(unittest.TestCase):
         self.assertTrue(result.full_menu)
         self.assertEqual(set(calls), set(outcomes))
 
-    def test_randomized_menus_match_exhaustive_when_intervals_cover(self):
+    def test_randomized_menus_match_best_feasible_payoff_when_intervals_cover(self):
         rng = random.Random(91)
         for _case in range(40):
             n = 32
@@ -104,7 +154,13 @@ class AdaptivePolicyTests(unittest.TestCase):
             feasible = [i for i in range(n) if actual[i] <= 5e6]
             oracle = max(feasible, key=lambda i:(outcomes[i].score,
                          -outcomes[i].peak_pa, -i)) if feasible else None
-            self.assertEqual(adaptive.selected, oracle)
+            if oracle is None:
+                self.assertIsNone(adaptive.selected)
+            else:
+                self.assertIsNotNone(adaptive.selected)
+                self.assertLessEqual(actual[adaptive.selected], 5e6)
+                self.assertAlmostEqual(outcomes[adaptive.selected].score,
+                                       outcomes[oracle].score, places=7)
 
 
 if __name__ == "__main__":
