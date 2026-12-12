@@ -27,11 +27,11 @@ function replaceSource(cellIndex, text) {
   }
 }
 
-replaceSource(0, `# Adaptive solver engagement audit
+replaceSource(0, `# Surrogate-first adaptive solver audit
 
-Calibrate pressure intervals on validation geologies, then test a frozen solver-call policy on separate test geologies. The full simulator evaluates every action during this audit so the adaptive shortlist can be compared with an exhaustive reference on identical states. The reported adaptive call count and time are replay estimates from those measured calls.
+Calibrate pressure intervals on validation geologies, then test the frozen policy on separate test geologies. The full simulator runs as an offline reference on each tested state; it does not make the adaptive policy call the solver for every action. Adaptive calls are counted only for actions that the policy would check.
 
-This is a two-stage, multi-operator decision audit with an explicit out-of-support full-solver trigger. It is not a physical safety certification.`);
+The policy accepts clear supported decisions from the surrogate and calibrated bounds. For uncertain cases it checks only actions that could change feasibility or payoff, escalating past a small first-pass budget only while uncertainty remains. A hard-budget stop is explicitly uncertified. This is a two-stage empirical audit, not a physical safety certification.`);
 
 const originalSetup = notebook.cells[2].source;
 replaceSource(2, Array.isArray(originalSetup) ? originalSetup.join("\n") : originalSetup);
@@ -51,6 +51,9 @@ STAGES = 2
 TOP_K = 3
 CAP_MPA = 5.0
 DAMAGE_PER_MPA2 = 1.0
+ADAPTIVE_FIRST_PASS_FRACTION = 0.15
+ADAPTIVE_MIN_FIRST_PASS_CALLS = 2
+ADAPTIVE_HARD_TOTAL_FRACTION = None  # None: continue only decision-critical checks until resolved
 POSITIVE_RATE_FRACTION = 0.5
 SHARED_PIPELINE_RATE_MULTIPLE = 2.0
 INFERENCE_BATCH = 32
@@ -131,6 +134,27 @@ smoke = adaptive_decide([0,1,2], 1, 5e6, {0:10.,1:20.,2:2.},
     lambda a:(smoke_checked.append(a) or smoke_outcomes[a]))
 assert smoke.selected == 0 and set(smoke_checked) == {0,1}
 assert "calibrated_pressure_interval_overlaps_cap" in dict(smoke.trigger_by_action)[1]
+clear_checked = []
+clear = adaptive_decide([0,1,2], 1, 5e6, {0:10.,1:8.,2:3.},
+    {0:2e6,1:2.5e6,2:1e6}, {0:0.,1:0.,2:0.}, smoke_margins,
+    lambda a:(clear_checked.append(a) or smoke_outcomes[a]))
+assert clear.selected == 0 and clear.certified and clear_checked == []
+ood_checked = []
+ood_outcomes = {0:SolverOutcome(6e6,20.),1:SolverOutcome(4e6,10.),
+                2:SolverOutcome(3e6,2.),3:SolverOutcome(2e6,1.)}
+ood = adaptive_decide([0,1,2,3], 1, 5e6, {0:20.,1:10.,2:2.,3:1.},
+    {0:1e6,1:2e6,2:3e6,3:4e6}, {i:0. for i in range(4)}, smoke_margins,
+    lambda a:(ood_checked.append(a) or ood_outcomes[a]),
+    out_of_support=True, max_solver_calls=1)
+assert ood.selected == 1 and ood.certified and ood_checked == [0,1]
+assert ood.escalated == (1,) and not ood.full_menu
+hard_limited = adaptive_decide([0,1,2,3], 1, 5e6,
+    {0:10.,1:20.,2:2.,3:1.}, {0:4e6,1:4e6,2:3e6,3:2e6},
+    {i:0. for i in range(4)}, smoke_margins,
+    lambda a:SolverOutcome(4e6, {0:10.,1:20.,2:2.,3:1.}[a]),
+    out_of_support=True, max_solver_calls=1, max_total_solver_calls=1)
+assert hard_limited.selected is None and not hard_limited.certified
+assert hard_limited.solver_budget_exhausted
 full_checked = []
 forced = adaptive_decide([0,1,2], 1, 5e6, {0:10.,1:20.,2:2.},
     {0:1e6,1:4.9e6,2:2e6}, {0:0.,1:200_000.,2:0.}, smoke_margins,
@@ -153,7 +177,10 @@ summary, verdict = adaptive_retest.run_adaptive_solver_audit(
     layouts=LAYOUTS, max_wells=MAX_TOTAL_WELLS, stages=STAGES,
     shortlist_size=TOP_K, cap=CAP_MPA*1e6, damage=DAMAGE_PER_MPA2,
     positive_rate=POSITIVE_RATE_FRACTION,
-    pipe_multiple=SHARED_PIPELINE_RATE_MULTIPLE, batch_size=INFERENCE_BATCH)
+    pipe_multiple=SHARED_PIPELINE_RATE_MULTIPLE, batch_size=INFERENCE_BATCH,
+    adaptive_solver_budget_fraction=ADAPTIVE_FIRST_PASS_FRACTION,
+    adaptive_min_solver_calls=ADAPTIVE_MIN_FIRST_PASS_CALLS,
+    adaptive_hard_solver_budget_fraction=ADAPTIVE_HARD_TOTAL_FRACTION)
 display(summary.round(4))
 archive = shutil.make_archive("/kaggle/working/co2_adaptive_solver_audit_results", "zip",
                               root_dir=ADAPTIVE_AUDIT_OUT)
@@ -164,16 +191,16 @@ ipy_display(FileLink(archive))`);
 replaceSource(5, `## What the run does
 
 1. **Validation calibration:** For each of five geology cohorts, it samples 10 validation geologies. It runs the full 256-action, eight-operator menu for two stages on a baseline Top-3 reachable path. It measures each seed model's peak-pressure disagreement and actual solver residual, then fits one-sided, geology-level split-conformal pressure bounds. Ten geologies are the minimum scale used for a finite 90% conformal rank here; this remains empirical calibration. If a matching completed calibration already exists in /kaggle/working/co2_adaptive_solver_audit/validation_calibration, the notebook validates its dataset/checkpoint hashes and scenario settings, then reuses it instead of repeating the long solver phase.
-2. **Geology support check:** It records log-permeability percentiles/spread and porosity summaries for each calibration geology. A test geology outside that cohort's observed descriptor ranges forces exhaustive solver evaluation.
-3. **Held-out test:** It requests up to 10 test geologies per cohort and automatically uses the same count across cohorts, limited by the cohort with the fewest eligible geologies after prior-test exclusions. In the run that just failed, Friendly has 9 eligible geologies, so the test will use 9 in each cohort. It crosses 2, 4 and 8 operators, one or two wells per operator where the eight-well limit permits, spread/clustered layouts, and two sequential stages. At every state the full solver evaluates the finite action menu to create an oracle. The adaptive policy is replayed against those measured outcomes; its next stage follows its own selected action.
+2. **Geology support check:** It records log-permeability percentiles/spread and porosity summaries for each calibration geology. If a test geology falls outside those descriptor ranges, the calibrated pressure intervals are not used to rule actions out. The policy still checks actions progressively instead of automatically solving the whole menu.
+3. **Held-out test:** It requests up to 10 test geologies per cohort and automatically uses the same count across cohorts, limited by the cohort with the fewest eligible geologies after prior-test exclusions. In the last run, Friendly had 9 eligible geologies, so this run uses 9 in each cohort. It crosses 2, 4 and 8 operators, one or two wells per operator, spread and clustered layouts, and two sequential stages. The full solver runs as an offline oracle. Adaptive calls are counted separately; each next stage follows the adaptive action, using the solver state only when that action was checked and the projected surrogate state otherwise.
 
 ## The adaptive trigger
 
-The policy always verifies the surrogate's Top 3. It then expands only when an unchecked action could still change the result: its calibrated pressure lower bound could be under the cap and its maximum possible injection score could beat the best verified feasible action, or it could win the pressure tie-break. Large seed disagreement widens the calibrated interval. If the geology is outside validation support, or calibration is missing/too weak, the policy calls the full solver for the whole menu. The replay treats objective differences up to 1e-7 kg and pressure differences up to 1 Pa as ties. The report counts near-cap, disagreement, objective-improvement, and out-of-support triggers separately.
+The policy makes no routine solver call when calibrated pressure bounds show a clear feasible action whose payoff cannot be beaten. Otherwise it checks the action with the greatest possible payoff first, then checks another only if it could still change feasibility or improve the incumbent. The first-pass budget is 15% of the menu (at least two actions). If uncertainty remains, it escalates past that budget only for unresolved, payoff-relevant actions, stopping as soon as they are resolved. Outside validation support, it does not use pressure intervals to prune, but still checks candidates progressively. An optional hard total budget returns an uncertified result; do not act on that result without further solver verification. Objective differences up to 1e-7 kg and pressure differences up to 1 Pa count as ties. The report records first-pass calls, escalation calls, zero-call states, and hard-budget stops.
 
 ## Read the verdict
 
-The adaptive policy verdict file reports held-out interval coverage, false-infeasible actions, missed better feasible actions, near-optimal decisions, solver-call reduction, and end-to-end time advantage. It also records requested, actual, and available held-out geology counts. The cohort coverage, state results, and action-menu CSVs let you inspect each cohort, geology, stage, and action. The calibration multipliers printed at the end of Phase 1 are large in some cohorts; that makes intervals wide and can trigger many solver calls. The held-out results will show whether the trigger still saves time while meeting the decision criteria. The recommendation is guarded-use only if the frozen test policy meets its predefined coverage and decision criteria; otherwise exhaustive verification remains the required fallback.
+The adaptive policy verdict file reports held-out interval coverage, false-infeasible actions, missed better feasible actions, near-optimal decisions, solver-call reduction, escalation frequency, and end-to-end time advantage. It also records requested, actual, and available held-out geology counts. The cohort coverage, state results, and action-menu CSVs let you inspect each cohort, geology, stage, and action. Large calibration multipliers can trigger more targeted checks. The guarded-use gate requires at least 90% fully covered test geologies overall and per cohort, zero false-infeasible actions, zero missed superior feasible actions, at least 99% near-optimal and certified states, at least 30% adaptive solver-call reduction, and no hard-budget exhaustion. If it fails, keep the policy in evaluation and refine calibration or narrow its validity domain.
 
 The completed validation calibration in the current Kaggle session took 94 minutes. The held-out phase is expected to take roughly 3–4 hours on a T4 at the current scale; a clean run without reusable calibration is roughly 4.5–5.5 hours. Wall time varies with solver steps and I/O. If the Kaggle session has reset, /kaggle/working is gone and Phase 1 must be restored from a downloaded audit archive or recomputed. Save the output ZIP when complete. The audit uses the existing co2_multiwell_v1 dataset and full-unroll-six CCS-GNN seeds discovered by the setup cell. No additional data attachment is needed.`);
 
