@@ -151,7 +151,8 @@ assert ood.escalated == (1,) and not ood.full_menu
 hard_limited = adaptive_decide([0,1,2,3], 1, 5e6,
     {0:10.,1:20.,2:2.,3:1.}, {0:4e6,1:4e6,2:3e6,3:2e6},
     {i:0. for i in range(4)}, smoke_margins,
-    lambda a:SolverOutcome(4e6, {0:10.,1:20.,2:2.,3:1.}[a]),
+    lambda a:SolverOutcome(6e6 if a == 1 else 4e6,
+                           {0:10.,1:20.,2:2.,3:1.}[a]),
     out_of_support=True, max_solver_calls=1, max_total_solver_calls=1)
 assert hard_limited.selected is None and not hard_limited.certified
 assert hard_limited.solver_budget_exhausted

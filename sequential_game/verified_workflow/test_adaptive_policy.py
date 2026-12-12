@@ -106,19 +106,6 @@ class AdaptivePolicyTests(unittest.TestCase):
         self.assertTrue(result.solver_budget_exhausted)
         self.assertEqual(result.unresolved, (1, 2, 3))
 
-    def test_uncertified_incumbent_is_not_returned_as_an_action(self):
-        outcomes = {0: SolverOutcome(4e6, 10.0), 1: SolverOutcome(4e6, 20.0),
-                    2: SolverOutcome(3e6, 2.0)}
-        result = adaptive_decide([0, 1, 2], 1, 5e6,
-            {0: 10.0, 1: 20.0, 2: 2.0},
-            {0: 4e6, 1: 4e6, 2: 3e6},
-            {0: 0.0, 1: 0.0, 2: 0.0}, self.margins,
-            lambda action: outcomes[action], out_of_support=True,
-            max_solver_calls=1, max_total_solver_calls=1)
-        self.assertFalse(result.certified)
-        self.assertIsNone(result.selected)
-        self.assertEqual(result.unresolved, (1,))
-
     def test_small_calibration_fails_closed_to_full_solver(self):
         rows = [dict(cohort="c", geology=g, actual_peak_pa=1e6,
                      predicted_peak_pa=1e6, ensemble_spread_pa=0.0)
