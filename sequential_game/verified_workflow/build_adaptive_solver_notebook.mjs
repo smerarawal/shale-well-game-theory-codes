@@ -61,7 +61,9 @@ TEST_PROFILE_CALLS_PER_GEOLOGY = STAGES * len(LAYOUTS) * sum(
     2**n for n in OPERATOR_COUNTS for w in WELLS_PER_OPERATOR if n*w <= MAX_TOTAL_WELLS)
 TEST_CALLS_UPPER = len(COHORTS_TO_TEST) * TEST_GEOLOGIES_PER_COHORT * TEST_PROFILE_CALLS_PER_GEOLOGY
 print(f"Upper-bound exhaustive reference calls: {CALIBRATION_CALLS_UPPER + TEST_CALLS_UPPER:,} "
-      f"plus Top-{TOP_K} replay calls; expected wall time about 110–150 minutes on a Kaggle T4.")`);
+      f"plus Top-{TOP_K} replay calls. The previous T4 run took 94 minutes for calibration; "
+      f"budget roughly 3–4 hours for the held-out phase at current scale (about 4.5–5.5 hours "
+      f"for a clean run). A matching saved validation calibration is reused automatically.")`);
 
 const sources = Object.fromEntries(Object.entries(sourceFiles).map(([name, sourcePath]) => [
   name,
@@ -161,9 +163,9 @@ ipy_display(FileLink(archive))`);
 
 replaceSource(5, `## What the run does
 
-1. **Validation calibration:** For each of five geology cohorts, it samples 10 validation geologies. It runs the full 256-action, eight-operator menu for two stages on a baseline Top-3 reachable path. It measures each seed model's peak-pressure disagreement and actual solver residual, then fits one-sided, geology-level split-conformal pressure bounds. Ten geologies are the minimum scale used for a finite 90% conformal rank here; this remains empirical calibration.
+1. **Validation calibration:** For each of five geology cohorts, it samples 10 validation geologies. It runs the full 256-action, eight-operator menu for two stages on a baseline Top-3 reachable path. It measures each seed model's peak-pressure disagreement and actual solver residual, then fits one-sided, geology-level split-conformal pressure bounds. Ten geologies are the minimum scale used for a finite 90% conformal rank here; this remains empirical calibration. If a matching completed calibration already exists in /kaggle/working/co2_adaptive_solver_audit/validation_calibration, the notebook validates its dataset/checkpoint hashes and scenario settings, then reuses it instead of repeating the long solver phase.
 2. **Geology support check:** It records log-permeability percentiles/spread and porosity summaries for each calibration geology. A test geology outside that cohort's observed descriptor ranges forces exhaustive solver evaluation.
-3. **Held-out test:** It samples 10 test geologies per cohort and crosses 2, 4 and 8 operators, one or two wells per operator where the eight-well limit permits, spread/clustered layouts, and two sequential stages. At every state the full solver evaluates the finite action menu to create an oracle. The adaptive policy is replayed against those measured outcomes; its next stage follows its own selected action.
+3. **Held-out test:** It requests up to 10 test geologies per cohort and automatically uses the same count across cohorts, limited by the cohort with the fewest eligible geologies after prior-test exclusions. In the run that just failed, Friendly has 9 eligible geologies, so the test will use 9 in each cohort. It crosses 2, 4 and 8 operators, one or two wells per operator where the eight-well limit permits, spread/clustered layouts, and two sequential stages. At every state the full solver evaluates the finite action menu to create an oracle. The adaptive policy is replayed against those measured outcomes; its next stage follows its own selected action.
 
 ## The adaptive trigger
 
@@ -171,9 +173,9 @@ The policy always verifies the surrogate's Top 3. It then expands only when an u
 
 ## Read the verdict
 
-The adaptive policy verdict file reports held-out interval coverage, false-infeasible actions, missed better feasible actions, near-optimal decisions, solver-call reduction, and end-to-end time advantage. The cohort coverage, state results, and action-menu CSVs let you inspect each cohort, geology, stage, and action. The recommendation is guarded-use only if the frozen test policy meets its predefined coverage and decision criteria; otherwise exhaustive verification remains the required fallback.
+The adaptive policy verdict file reports held-out interval coverage, false-infeasible actions, missed better feasible actions, near-optimal decisions, solver-call reduction, and end-to-end time advantage. It also records requested, actual, and available held-out geology counts. The cohort coverage, state results, and action-menu CSVs let you inspect each cohort, geology, stage, and action. The calibration multipliers printed at the end of Phase 1 are large in some cohorts; that makes intervals wide and can trigger many solver calls. The held-out results will show whether the trigger still saves time while meeting the decision criteria. The recommendation is guarded-use only if the frozen test policy meets its predefined coverage and decision criteria; otherwise exhaustive verification remains the required fallback.
 
-The estimated run is about 110–150 minutes on a Kaggle T4, depending on solver steps and I/O. Save the output ZIP when complete. The audit uses the existing co2_multiwell_v1 dataset and full-unroll-six CCS-GNN seeds discovered by the setup cell. No GitHub clone or additional data attachment is needed.`);
+The completed validation calibration in the current Kaggle session took 94 minutes. The held-out phase is expected to take roughly 3–4 hours on a T4 at the current scale; a clean run without reusable calibration is roughly 4.5–5.5 hours. Wall time varies with solver steps and I/O. If the Kaggle session has reset, /kaggle/working is gone and Phase 1 must be restored from a downloaded audit archive or recomputed. Save the output ZIP when complete. The audit uses the existing co2_multiwell_v1 dataset and full-unroll-six CCS-GNN seeds discovered by the setup cell. No additional data attachment is needed.`);
 
 notebook.metadata = notebook.metadata ?? {};
 notebook.metadata.kernelspec = { display_name: "Python 3", language: "python", name: "python3" };

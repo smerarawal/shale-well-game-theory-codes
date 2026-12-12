@@ -3,6 +3,7 @@ from itertools import product
 from pathlib import Path
 from time import perf_counter
 import json
+import hashlib
 
 import numpy as np
 import pandas as pd
@@ -14,6 +15,7 @@ from shortlist import settings
 
 
 TOL=1e-8
+DEFAULT_TEST_EXCLUSIONS=(41050,241001,241041,241042,241049,2141000,2141027,2141036,2141045)
 
 
 def geology_descriptor(geo):
@@ -292,10 +294,18 @@ def geology_rows(tr,data_dir,cohorts,per_cohort,exclude,seed,split="test"):
                                   for k in ("phi","kx_mD","kz_mD","dx_ft","dy_ft","dz_ft")}
 
 
+def eligible_geology_counts(tr,data_dir,cohorts,exclude=DEFAULT_TEST_EXCLUSIONS,split="test"):
+    counts={}
+    for cohort in cohorts:
+        data=tr.load_cohort(data_dir,split,cohort)
+        counts[cohort]=len(set(map(int,data["geology_seed"]))-set(exclude))
+    return counts
+
+
 def run(data_dir,out,config,tr,members,device,cohorts=("friendly","challenging","upper_ness"),
         per_cohort=1,operators=(2,4,8),well_counts=(1,2),layouts=("spread","clustered"),
         max_wells=8,stages=2,shortlist_size=3,cap=5e6,damage=1.,positive_rate=.5,
-        pipe_multiple=2.,batch_size=32,exclude=(41050,241001,241041,241042,241049,2141000,2141027,2141036,2141045),
+        pipe_multiple=2.,batch_size=32,exclude=DEFAULT_TEST_EXCLUSIONS,
         split="test",adaptive_margins=None,adaptive_support=None):
     if per_cohort<1 or not 1<=stages<=6 or not 0<positive_rate<=1 or pipe_multiple<=0 or batch_size<1:
         raise ValueError("Invalid sampling, horizon, rate, capacity, or batch size")
@@ -410,6 +420,73 @@ def _load_calibration_support(layouts_path):
     return support
 
 
+def _adaptive_input_manifest(data_dir,members):
+    config_path=Path(data_dir)/"dataset_config.json"
+    if not config_path.is_file():
+        return None
+    checkpoints=[]
+    for member in members:
+        path=Path(member["path"])
+        if not path.is_file():
+            return None
+        digest=hashlib.sha256(path.read_bytes()).hexdigest()
+        checkpoints.append({"path":str(path),"sha256":digest})
+    return {"dataset_config_sha256":hashlib.sha256(config_path.read_bytes()).hexdigest(),
+            "checkpoints":checkpoints}
+
+
+def _validation_calibration_cache_valid(calibration_out,out,data_dir,config,members,
+        cohorts,geologies_per_cohort,stages,shortlist_size,cap,damage,positive_rate,
+        pipe_multiple,max_wells):
+    """Check whether completed validation solver outputs can be reused safely."""
+    required=[calibration_out/"scenario.json",calibration_out/"state_results.csv",
+              calibration_out/"layouts.json",out/"input_hashes.json"]
+    if any(not path.is_file() for path in required):
+        return False,"missing validation artifact or input manifest"
+    menu_files=sorted(calibration_out.glob("action_menu_*.csv"))
+    if not menu_files:
+        return False,"no saved validation action menus"
+    try:
+        saved_inputs=json.loads((out/"input_hashes.json").read_text(encoding="utf-8"))
+        expected_inputs=_adaptive_input_manifest(data_dir,members)
+        if expected_inputs is None:
+            return False,"dataset config or checkpoint is unavailable"
+        if saved_inputs.get("dataset_config_sha256")!=expected_inputs["dataset_config_sha256"]:
+            return False,"dataset config hash changed"
+        saved_checkpoints=saved_inputs.get("checkpoints",[])
+        if [(x.get("path"),x.get("sha256")) for x in saved_checkpoints]!=[
+                (x["path"],x["sha256"]) for x in expected_inputs["checkpoints"]]:
+            return False,"checkpoint hashes changed"
+        meta=json.loads((calibration_out/"scenario.json").read_text(encoding="utf-8"))
+        expected_solver=json.loads(json.dumps(settings(config)))
+        expected_values={"split":"validation","grid":[[8,1,"spread"]],
+            "solver":expected_solver,"horizon":stages,"shortlist":shortlist_size,
+            "cap_pa":cap,"positive_rate_fraction":positive_rate,
+            "field_pipeline_multiple_of_rate":pipe_multiple,"damage_per_mpa2":damage}
+        for key,value in expected_values.items():
+            if meta.get(key)!=value:
+                return False,f"validation scenario setting changed: {key}"
+        counts={c:sum(1 for cc,_gid in meta.get("cohort_geology",[]) if cc==c)
+                for c in cohorts}
+        if (meta.get("incomplete_cases",0)!=0 or meta.get("completed_cases",0)!=sum(counts.values())
+                or any(counts[c]<geologies_per_cohort for c in cohorts)):
+            return False,f"validation calibration is incomplete: {counts}"
+        if len(menu_files)<meta.get("completed_cases",0):
+            return False,"one or more validation action menus are missing"
+        frame=pd.concat([pd.read_csv(path) for path in menu_files],ignore_index=True)
+        if not {"cohort","geology","solver_peak_mpa","neural_peak_mpa",
+                "ensemble_spread_mpa"}.issubset(frame.columns):
+            return False,"validation action menus lack calibration fields"
+        if frame[["solver_peak_mpa","neural_peak_mpa","ensemble_spread_mpa"]].isna().any().any():
+            return False,"validation action menus contain missing pressure values"
+        menu_counts=frame.groupby("cohort").geology.nunique().to_dict()
+        if any(int(menu_counts.get(c,0))<geologies_per_cohort for c in cohorts):
+            return False,f"saved action menus have too few calibration geologies: {menu_counts}"
+    except Exception as error:
+        return False,f"could not validate saved calibration: {error}"
+    return True,"matching complete validation calibration"
+
+
 def run_adaptive_solver_audit(data_dir,out,config,tr,members,device,
         cohorts=("friendly","intermediate","challenging","tarbert","upper_ness"),
         calibration_geologies_per_cohort=10,test_geologies_per_cohort=4,
@@ -421,18 +498,25 @@ def run_adaptive_solver_audit(data_dir,out,config,tr,members,device,
     out.mkdir(parents=True,exist_ok=True)
     calibration_out=out/"validation_calibration"
     test_out=out/"heldout_test"
-    for folder in (calibration_out,test_out):
-        folder.mkdir(parents=True,exist_ok=True)
+    calibration_out.mkdir(parents=True,exist_ok=True)
+    test_out.mkdir(parents=True,exist_ok=True)
+    cache_valid,cache_reason=_validation_calibration_cache_valid(
+        calibration_out,out,data_dir,config,members,cohorts,
+        calibration_geologies_per_cohort,stages,shortlist_size,cap,damage,
+        positive_rate,pipe_multiple,max_wells)
+    if cache_valid:
+        print("Reusing saved validation calibration; expensive Phase 1 solver calls are skipped.",flush=True)
+    else:
+        print(f"Phase 1/2: calibrating pressure intervals on validation geologies ({cache_reason})",flush=True)
         for pattern in ("action_menu_*.csv","state_results.csv","scaling_summary.csv",
                         "layouts.json","scenario.json","incomplete_cases.csv"):
-            for stale in folder.glob(pattern):
+            for stale in calibration_out.glob(pattern):
                 stale.unlink()
-    print("Phase 1/2: calibrating pressure intervals on validation geologies",flush=True)
-    run(data_dir,calibration_out,config,tr,members,device,cohorts=cohorts,
-        per_cohort=calibration_geologies_per_cohort,operators=(8,),well_counts=(1,),
-        layouts=("spread",),max_wells=max_wells,stages=stages,shortlist_size=shortlist_size,
-        cap=cap,damage=damage,positive_rate=positive_rate,pipe_multiple=pipe_multiple,
-        batch_size=batch_size,exclude=(),split="validation")
+        run(data_dir,calibration_out,config,tr,members,device,cohorts=cohorts,
+            per_cohort=calibration_geologies_per_cohort,operators=(8,),well_counts=(1,),
+            layouts=("spread",),max_wells=max_wells,stages=stages,shortlist_size=shortlist_size,
+            cap=cap,damage=damage,positive_rate=positive_rate,pipe_multiple=pipe_multiple,
+            batch_size=batch_size,exclude=(),split="validation")
     cal_meta=json.loads((calibration_out/"scenario.json").read_text(encoding="utf-8"))
     calibration_counts={c:sum(1 for cc,_gid in cal_meta["cohort_geology"] if cc==c)
                         for c in cohorts}
@@ -463,6 +547,21 @@ def run_adaptive_solver_audit(data_dir,out,config,tr,members,device,
     (out/"adaptive_calibration.json").write_text(json.dumps(calibration_report,indent=2),encoding="utf-8")
     print("Calibration multipliers:",json.dumps(margin_json,sort_keys=True),flush=True)
 
+    requested_test_geologies=test_geologies_per_cohort
+    available_test_geologies=eligible_geology_counts(
+        tr,data_dir,cohorts,exclude=DEFAULT_TEST_EXCLUSIONS,split="test")
+    test_geologies_per_cohort=min(requested_test_geologies,
+                                  min(available_test_geologies.values()))
+    if test_geologies_per_cohort<1:
+        raise ValueError(f"No eligible held-out test geologies after exclusions: {available_test_geologies}")
+    if test_geologies_per_cohort<requested_test_geologies:
+        print(f"Requested {requested_test_geologies} held-out geologies per cohort; "
+              f"using {test_geologies_per_cohort} to match availability across cohorts. "
+              f"Eligible counts: {available_test_geologies}",flush=True)
+    for pattern in ("action_menu_*.csv","state_results.csv","scaling_summary.csv",
+                    "layouts.json","scenario.json","incomplete_cases.csv"):
+        for stale in test_out.glob(pattern):
+            stale.unlink()
     print("Phase 2/2: evaluating frozen triggers on held-out test geologies",flush=True)
     summary=run(data_dir,test_out,config,tr,members,device,cohorts=cohorts,
         per_cohort=test_geologies_per_cohort,operators=operators,well_counts=well_counts,
@@ -533,121 +632,15 @@ def run_adaptive_solver_audit(data_dir,out,config,tr,members,device,
         false_infeasible==0 and missed==0 and near_optimal>=.99 and call_reduction>0
         else "retain_exhaustive_fallback_and_refine_calibration")
     verdict={"recommendation":recommendation,"test_states":n_states,
+        "requested_test_geologies_per_cohort":requested_test_geologies,
+        "actual_test_geologies_per_cohort":test_geologies_per_cohort,
+        "eligible_test_geologies_by_cohort":available_test_geologies,
         "validation_test_geology_overlap":overlap,
         "test_geology_family_coverage":coverage,"test_action_interval_coverage":action_coverage,
         "minimum_cohort_geology_family_coverage":minimum_cohort_coverage,
         "target_geology_family_coverage":1-calibration_alpha,
         "false_infeasible_actions":false_infeasible,"missed_better_feasible_actions":missed,
         "adaptive_exact_action_match_fraction":float(states.adaptive_exact_match.mean()) if n_states else 0.0,
-        "adaptive_near_optimal_fraction":near_optimal,"adaptive_solver_call_reduction":call_reduction,
-        "adaptive_test_time_speedup_vs_full":float(states.full_solver_s.sum()/
-            max(1e-12,states.adaptive_total_s.sum())),
-        "limitations":["Short multi-stage test, binary rate menu, tested solver and geology support only.",
-            "Pressure interval coverage is empirical and does not prove real-reservoir safety.",
-            "Use exhaustive solver for any checkpoint, action menu, or geology outside this tested scope."]}
-    (out/"adaptive_policy_verdict.json").write_text(json.dumps(verdict,indent=2),encoding="utf-8")
-    print("Adaptive held-out verdict:",json.dumps(verdict,sort_keys=True),flush=True)
-    print("Saved adaptive audit:",out,flush=True)
-    return summary,verdict
-
-
-def _json_safe_margin(margin):
-    return {"cohort":margin.cohort,
-        "q_below":margin.q_below if np.isfinite(margin.q_below) else None,
-        "q_above":margin.q_above if np.isfinite(margin.q_above) else None,
-        "calibration_geologies":margin.calibration_geologies,"source":margin.source,
-        "alpha":margin.alpha,"spread_floor_pa":margin.spread_floor_pa}
-
-
-def _load_calibration_support(layouts_path):
-    layouts=json.loads(layouts_path.read_text(encoding="utf-8"))
-    grouped={}
-    for row in layouts:
-        cohort=row["cohort"]
-        grouped.setdefault(cohort,{})[int(row["geology"])]=row["geology_descriptor"]
-    support={}
-    for cohort,geologies in grouped.items():
-        names=next(iter(geologies.values())).keys()
-        support[cohort]={name:[min(d[name] for d in geologies.values()),
-                               max(d[name] for d in geologies.values())] for name in names}
-    return support
-
-
-def run_adaptive_solver_audit(data_dir,out,config,tr,members,device,
-        cohorts=("friendly","intermediate","challenging","tarbert","upper_ness"),
-        calibration_geologies_per_cohort=10,test_geologies_per_cohort=4,
-        calibration_alpha=.10,minimum_calibration_geologies=9,
-        operators=(2,4,8),well_counts=(1,2),layouts=("spread","clustered"),
-        max_wells=8,stages=2,shortlist_size=3,cap=5e6,damage=1.,positive_rate=.5,
-        pipe_multiple=2.,batch_size=32):
-    """Calibrate on validation geologies, then test one frozen policy on held-out cases."""
-    out.mkdir(parents=True,exist_ok=True)
-    calibration_out=out/"validation_calibration"
-    test_out=out/"heldout_test"
-    print("Phase 1/2: calibrating pressure intervals on validation geologies",flush=True)
-    run(data_dir,calibration_out,config,tr,members,device,cohorts=cohorts,
-        per_cohort=calibration_geologies_per_cohort,operators=(8,),well_counts=(1,),
-        layouts=("spread",),max_wells=max_wells,stages=stages,shortlist_size=shortlist_size,
-        cap=cap,damage=damage,positive_rate=positive_rate,pipe_multiple=pipe_multiple,
-        batch_size=batch_size,exclude=(),split="validation")
-    menu_files=sorted(calibration_out.glob("action_menu_*.csv"))
-    if not menu_files:
-        raise RuntimeError("Validation calibration wrote no complete action menus")
-    calibration=pd.concat([pd.read_csv(path) for path in menu_files],ignore_index=True)
-    rows=[]
-    for row in calibration.itertuples(index=False):
-        rows.append(dict(cohort=row.cohort,geology=row.geology,
-            actual_peak_pa=float(row.solver_peak_mpa)*1e6,
-            predicted_peak_pa=float(row.neural_peak_mpa)*1e6,
-            ensemble_spread_pa=float(row.ensemble_spread_mpa)*1e6))
-    margins=fit_pressure_margins(rows,alpha=calibration_alpha,
-        minimum_geologies=minimum_calibration_geologies)
-    support=_load_calibration_support(calibration_out/"layouts.json")
-    margin_json={cohort:_json_safe_margin(margin) for cohort,margin in margins.items()}
-    calibration_report={"split":"validation","alpha":calibration_alpha,
-        "minimum_calibration_geologies":minimum_calibration_geologies,
-        "geologies_per_cohort":{c:m.calibration_geologies for c,m in margins.items()},
-        "pressure_margins":margin_json,"geology_descriptor_bounds":support,
-        "scope":"N=8, one well per operator, spread layout; two-stage baseline-reachable trajectories",
-        "warning":"Empirical geology-level calibration. It is not a formal physical safety guarantee."}
-    (out/"adaptive_calibration.json").write_text(json.dumps(calibration_report,indent=2),encoding="utf-8")
-    print("Calibration multipliers:",json.dumps(margin_json,sort_keys=True),flush=True)
-
-    print("Phase 2/2: evaluating frozen triggers on held-out test geologies",flush=True)
-    summary=run(data_dir,test_out,config,tr,members,device,cohorts=cohorts,
-        per_cohort=test_geologies_per_cohort,operators=operators,well_counts=well_counts,
-        layouts=layouts,max_wells=max_wells,stages=stages,shortlist_size=shortlist_size,
-        cap=cap,damage=damage,positive_rate=positive_rate,pipe_multiple=pipe_multiple,
-        batch_size=batch_size,split="test",adaptive_margins=margins,adaptive_support=support)
-    states=pd.read_csv(test_out/"state_results.csv")
-    menu_files=sorted(test_out.glob("action_menu_*.csv"))
-    action_rows=pd.concat([pd.read_csv(path) for path in menu_files],ignore_index=True)
-    coverage_rows=[]
-    for cohort,frame in action_rows.groupby("cohort"):
-        within=(frame.adaptive_pressure_lower_mpa<=frame.solver_peak_mpa)&(
-                 frame.solver_peak_mpa<=frame.adaptive_pressure_upper_mpa)
-        false_infeasible=(frame.adaptive_pressure_lower_mpa>cap/1e6)&(
-                           frame.solver_peak_mpa<=cap/1e6)
-        forced=frame.adaptive_trigger.fillna("").str.startswith(
-            "forced_full_solver:geology_outside_validation_support")
-        coverage_rows.append(dict(cohort=cohort,actions=len(frame),
-            interval_coverage=float(within.mean()),false_infeasible=int(false_infeasible.sum()),
-            ood_forced_full_actions=int(forced.sum())))
-    cohort_coverage=pd.DataFrame(coverage_rows)
-    cohort_coverage.to_csv(out/"adaptive_test_coverage_by_cohort.csv",index=False)
-    n_states=len(states)
-    total_actions=int(states.adaptive_interval_actions.sum())
-    coverage=float(states.adaptive_interval_coverage.sum()/max(1,total_actions))
-    false_infeasible=int(states.adaptive_false_infeasible.sum())
-    missed=int(states.adaptive_missed_better_feasible.sum())
-    near_optimal=float(states.adaptive_near_optimal.mean()) if n_states else 0.0
-    call_reduction=float(1-states.adaptive_verified_calls.sum()/max(1,states.full_menu_calls.sum()))
-    recommendation=("candidate_for_guarded_use" if coverage>=1-calibration_alpha and
-        false_infeasible==0 and missed==0 and near_optimal>=.99 and call_reduction>0
-        else "retain_exhaustive_fallback_and_refine_calibration")
-    verdict={"recommendation":recommendation,"test_states":n_states,
-        "test_action_interval_coverage":coverage,"target_interval_coverage":1-calibration_alpha,
-        "false_infeasible_actions":false_infeasible,"missed_better_feasible_actions":missed,
         "adaptive_near_optimal_fraction":near_optimal,"adaptive_solver_call_reduction":call_reduction,
         "adaptive_test_time_speedup_vs_full":float(states.full_solver_s.sum()/
             max(1e-12,states.adaptive_total_s.sum())),
