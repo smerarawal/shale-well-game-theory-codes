@@ -52,6 +52,40 @@ small block before increasing the dimensions. The solver uses SciPy sparse
 linear algebra when SciPy is available. This is a numerical smoke run, not
 proof of physical correctness.
 
+## 2a. Run the comprehensive numerical verification and figures
+
+This is the recommended next run after pulling the latest branch. It runs
+hydrostatic stability, one-cell-y parity against the existing x-z solver,
+buoyant-rise and zero-gravity controls, a one-day/half-day timestep sensitivity
+comparison, and six-stage rollouts in homogeneous, layered, and channelized
+synthetic blocks. It writes check tables and figures into one folder.
+
+```python
+from IPython.display import FileLink, display
+import shutil
+
+subprocess.run([
+    sys.executable, str(CODE / 'run_co2_xyz_verification.py'),
+    '--output-dir', '/kaggle/working/co2_3d_verification',
+    '--shape', '12', '16', '16',
+    '--stages', '6', '--days-per-stage', '30',
+    '--seed', '241001',
+], check=True)
+
+zip_path = shutil.make_archive(
+    '/kaggle/working/co2_3d_verification_results',
+    'zip', root_dir='/kaggle/working/co2_3d_verification'
+)
+display(FileLink(zip_path))
+```
+
+Read `verification_summary.json` first, then inspect `verification_checks.csv`,
+`stage_metrics.csv`, `synthetic_stage_metrics.png`,
+`synthetic_final_xz_slices.png`, and `buoyancy_centroid.png`. The one-cell-y
+comparison checks the 3D solver against the 2D x-z solver under matching
+assumptions. Timestep sensitivity is reported as a number, not judged by a
+universal threshold. Passing these small checks is not field validation.
+
 ## 3. Prepare a real 3D geology NPZ
 
 Attach a static-model export that contains four numeric arrays with the same
@@ -60,12 +94,55 @@ three-dimensional `[z,y,x]` shape:
 - `kx_mD`, `ky_mD`, `kz_mD`: directional permeability in mD;
 - `phi`: porosity as a fraction between zero and one;
 - optional scalar `dx_ft`, `dy_ft`, `dz_ft`: cell dimensions in feet.
+- optional `p_init_pa`: finite initial pressure field in Pa with the same
+  `[z,y,x]` shape. Without it, the runner initializes a hydrostatic brine
+  profile with zero gauge pressure at the shallow top-cell datum.
+- optional `wells_zyx_rate_m3_s`: numeric `(n_wells,4)` array with zero-based
+  `(z,y,x,rate_m3_s)` entries. This supports per-geology well layouts.
 
 The file must be a genuine 3D geological model. Do not extrude the current 2D
 x-z dataset. Record the source model, units, grid orientation, active-cell
 handling, and any upscaling used to produce this NPZ. The current driver expects
 a regular Cartesian grid and does not handle corner-point geometry, inactive
 cells, faults, transmissibility multipliers, or completion/well-index data.
+
+## 3a. Organize true 3D inputs for all five cohorts
+
+Put one or more independent 3D realizations under each cohort folder. A single
+file per folder is enough to check that the pipeline runs; it is not enough to
+estimate a cohort distribution.
+
+```text
+/kaggle/input/co2-3d-cohorts/
+  friendly/realization_001.npz
+  intermediate/realization_001.npz
+  challenging/realization_001.npz
+  tarbert/realization_001.npz
+  upper_ness/realization_001.npz
+```
+
+## 3b. Run the five-cohort 3D sweep
+
+```python
+subprocess.run([
+    sys.executable, str(CODE / 'run_co2_xyz_cohort_sweep.py'),
+    '--input-root', '/kaggle/input/co2-3d-cohorts',
+    '--output-dir', '/kaggle/working/co2_3d_all_cohorts',
+    '--stages', '6', '--days-per-stage', '30',
+], check=True)
+
+zip_path = shutil.make_archive(
+    '/kaggle/working/co2_3d_all_cohorts_results',
+    'zip', root_dir='/kaggle/working/co2_3d_all_cohorts'
+)
+display(FileLink(zip_path))
+```
+
+The driver requires at least one genuine 3D NPZ in each of Friendly,
+Intermediate, Challenging, Tarbert, and Upper Ness. Wells can be stored per NPZ
+or supplied identically with repeated `--well z,y,x,rate_m3_s` options. For a
+cohort comparison, keep the operating schedule comparable and record any
+grid/upscaling differences.
 
 ## 4. Run both synthetic and real cases
 
@@ -100,10 +177,11 @@ operating recommendations.
 Each case writes `stage_metrics.csv`, `final_state.npz`,
 `final_state_slices.png`, and `run_manifest.json`. The CSV reports stage-end
 pressure maximum, mobile/trapped saturation, plume fraction, injected CO2, and
-mass-balance residual. The pressure is gauge pressure relative to the zero
-initial state in this closed-boundary prototype. A stage-end maximum does not
-bound within-stage pressure peaks. The run manifest deliberately marks outputs
-as experimental and records the solver limitations.
+mass-balance residual. Synthetic pressure starts in hydrostatic equilibrium;
+`max_overpressure_MPa` reports pressure above that initial field. The zero
+shallow datum is gauge pressure, not calibrated absolute reservoir pressure.
+A stage-end maximum does not bound within-stage pressure peaks. The run
+manifest deliberately marks outputs as experimental and records limitations.
 
 After a successful run, zip the output directory before the Kaggle session
 ends. Keep synthetic and real outputs separate. The required next checks are
