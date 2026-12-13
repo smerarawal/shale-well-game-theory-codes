@@ -98,6 +98,19 @@ def rank_pressure(model_peaks,mass,cap,damage):
         -scores[j] if model_peaks[j]<=cap else model_peaks[j],model_peaks[j],j))
 
 
+def predicted_successor_state(predicted_states,action,previous_state,duration_s,injected_mass_kg):
+    """Complete a surrogate-predicted field state with known solver bookkeeping.
+
+    The learned model predicts the five spatial fields in STATE_KEYS. It does
+    not predict elapsed time or cumulative injected mass; both follow exactly
+    from the selected action's configured schedule.
+    """
+    successor={key:np.asarray(value[action]).copy() for key,value in predicted_states.items()}
+    successor["time_s"]=float(previous_state["time_s"]+duration_s)
+    successor["injected_co2_kg"]=float(previous_state["injected_co2_kg"]+injected_mass_kg)
+    return successor
+
+
 def nash_sets(masses,peaks,cap,damage,players):
     """Ordinary pure Nash and Nash on the joint cap-feasible finite menu."""
     dims=(2,)*players
@@ -300,7 +313,8 @@ def same_state_case(geo,gid,cohort,operators,wells_per_operator,layout,spec,tr,m
             if adaptive.selected in adaptive.verified:
                 state=full_data[adaptive.selected][0]
             else:
-                state={k:v[adaptive.selected].copy() for k,v in predicted_states.items()}
+                state=predicted_successor_state(predicted_states,adaptive.selected,state,
+                    seconds,float(planned_mass[adaptive.selected]))
         else:
             state=fast_data[chosen][0]
     return records,menus,sites
