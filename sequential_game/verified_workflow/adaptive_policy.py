@@ -43,6 +43,9 @@ class AdaptiveDecision:
     unresolved: tuple[int, ...]
     escalated: tuple[int, ...]
     first_pass_calls: int
+    pressure_tie_checked: tuple[int, ...]
+    pressure_tie_unresolved: tuple[int, ...]
+    pressure_tie_resolved: bool
 
 
 def _finite_sample_quantile(values: list[float], alpha: float) -> float:
@@ -130,6 +133,8 @@ def adaptive_decide(
     max_total_solver_calls: int | None = None,
     damage_per_mpa2: float = 1.0,
     objective_tolerance_kg: float = 1e-7,
+    pressure_tie_tolerance_pa: float = 50_000.0,
+    max_pressure_tie_checks: int = 2,
 ) -> AdaptiveDecision:
     """Use the surrogate by default; verify only decision-critical candidates.
 
@@ -143,8 +148,10 @@ def adaptive_decide(
     result is explicitly uncertified and must not be acted on.
 
     ``certified`` refers to the supplied empirical bounds and payoff model. It
-    is not a physical safety guarantee. Pressure-only tie-breaks between
-    equal-payoff actions remain surrogate-ranked unless an action is checked.
+    is not a physical safety guarantee. If equal-payoff actions may differ in
+    pressure by at least ``pressure_tie_tolerance_pa``, the policy checks up to
+    ``max_pressure_tie_checks`` promising alternatives and reports any
+    unresolved pressure tie separately from payoff certification.
     """
     ranked = tuple(int(x) for x in order)
     if not ranked or len(set(ranked)) != len(ranked):
@@ -160,6 +167,9 @@ def adaptive_decide(
         raise ValueError("The total solver-call limit cannot be below the first-pass budget")
     if not isfinite(damage_per_mpa2) or damage_per_mpa2 < 0:
         raise ValueError("damage_per_mpa2 must be finite and nonnegative")
+    if (not isfinite(pressure_tie_tolerance_pa) or pressure_tie_tolerance_pa < 0
+            or max_pressure_tie_checks < 0):
+        raise ValueError("Invalid pressure tie-check settings")
     for action in ranked:
         if action not in masses_kg or action not in predicted_peak_pa or action not in ensemble_spread_pa:
             raise ValueError(f"Missing action prediction or mass for {action}")
@@ -178,6 +188,8 @@ def adaptive_decide(
     calibrated = (isfinite(margins.q_below) and isfinite(margins.q_above)
                   and not out_of_support)
     outcomes: dict[int, object] = {}
+    pressure_tie_checked: list[int] = []
+    pressure_tie_unresolved: list[int] = []
     trigger: dict[int, str] = ({a:"out_of_support_action_pending_selective_check" for a in ranked}
                               if out_of_support else {})
     pruned: dict[int, str] = {}
@@ -208,11 +220,11 @@ def adaptive_decide(
                                      -float(outcomes[a].peak_pa), -a), default=None)
         return _adaptive_result(ranked, initial_k, outcomes, trigger, pruned,
             lower, upper, cap_pa, selected, True, "forced_full_solver:" + force_full_reason,
-            False, (), (), len(ranked), len(ranked))
+            False, (), (), len(ranked), len(ranked), pressure_tie_checked,
+            pressure_tie_unresolved, True)
 
-    # A clear, supported winner needs no exact-solver call. Equal feasible
-    # payoff profiles are treated as economically equivalent; their pressure
-    # tie-break remains the surrogate's responsibility.
+    # A clear, supported payoff winner needs no exact-solver call unless an
+    # equal-payoff profile could materially improve pressure headroom.
     if calibrated:
         possible = [a for a in ranked if lower[a] <= cap_pa]
         if not possible:
@@ -229,7 +241,10 @@ def adaptive_decide(
             contenders = [a for a in possible if a != candidate and
                 _utility_upper(masses_kg[a], lower[a], cap_pa, damage_per_mpa2)
                 > candidate_score + objective_tolerance_kg]
-            if not contenders:
+            tie_contenders = [a for a in possible if a != candidate and
+                abs(float(masses_kg[a])-candidate_score) <= objective_tolerance_kg and
+                lower[a] < upper[candidate]-pressure_tie_tolerance_pa]
+            if not contenders and not tie_contenders:
                 trigger[candidate] = "surrogate_only_clear_pressure_and_payoff_bounds"
                 for action in ranked:
                     if action != candidate:
@@ -274,17 +289,39 @@ def adaptive_decide(
                 # Outside support or without finite calibration, mass is the
                 # only safe upper bound on payoff for an unchecked action.
                 upper_score = {a:float(masses_kg[a]) for a in remaining}
-            candidates = [a for a in remaining
-                          if upper_score[a] > incumbent_score + objective_tolerance_kg]
+            payoff_candidates = [a for a in remaining
+                if upper_score[a] > incumbent_score + objective_tolerance_kg]
             for action in remaining:
-                if action not in candidates:
+                if action not in payoff_candidates:
                     pruned[action] = "payoff_upper_bound_dominated_or_tied"
-            candidate_reason = "possible_payoff_improvement"
+            if calibrated:
+                pressure_candidates = [a for a in remaining
+                    if a not in payoff_candidates and
+                    abs(float(masses_kg[a])-incumbent_score) <= objective_tolerance_kg and
+                    lower[a] < float(outcomes[incumbent].peak_pa)-pressure_tie_tolerance_pa]
+            else:
+                # Outside support, model spread is a trigger only; it is not a
+                # calibrated interval and cannot certify a pressure comparison.
+                pressure_candidates = [a for a in remaining
+                    if a not in payoff_candidates and
+                    abs(float(masses_kg[a])-incumbent_score) <= objective_tolerance_kg and
+                    float(predicted_peak_pa[a])-float(ensemble_spread_pa[a])
+                        < float(outcomes[incumbent].peak_pa)-pressure_tie_tolerance_pa]
+            tie_slots=max(0,max_pressure_tie_checks-len(pressure_tie_checked))
+            if len(pressure_candidates)>tie_slots:
+                pressure_tie_unresolved.extend(a for a in pressure_candidates[tie_slots:]
+                                               if a not in pressure_tie_unresolved)
+            pressure_candidates=pressure_candidates[:tie_slots]
+            candidates=payoff_candidates+pressure_candidates
+            candidate_reason=("possible_payoff_improvement" if payoff_candidates
+                              else "pressure_tiebreak_uncertainty")
 
         if not candidates:
             certified = True
             reason = ("adaptive_certified_best_feasible" if incumbent is not None
                       else "adaptive_certified_no_feasible_action")
+            if pressure_tie_unresolved:
+                reason += "_pressure_tie_unresolved"
             break
         if len(outcomes) >= total_budget:
             unresolved = candidates
@@ -316,6 +353,9 @@ def adaptive_decide(
                    else "uncalibrated_uncertainty_escalation" if escalation_started
                    else "out_of_support_progressive_check" if out_of_support
                    else "uncalibrated_progressive_check")
+        if action in pressure_candidates if incumbent is not None else False:
+            why = "pressure_tiebreak_uncertainty" if calibrated else "uncalibrated_predicted_pressure_tiebreak"
+            pressure_tie_checked.append(action)
         verify_one(action, why)
 
     feasible = tuple(a for a, result in outcomes.items() if float(result.peak_pa) <= cap_pa)
@@ -324,7 +364,9 @@ def adaptive_decide(
                 if certified else None)
     return _adaptive_result(ranked, initial_k, outcomes, trigger, pruned,
         lower, upper, cap_pa, selected, certified, reason, budget_exhausted, unresolved,
-        escalated, min(len(outcomes), first_pass_budget), first_pass_budget)
+        escalated, min(len(outcomes), first_pass_budget), first_pass_budget,
+        pressure_tie_checked, pressure_tie_unresolved,
+        not pressure_tie_unresolved)
 
 
 def _utility_upper(mass: float, pressure_lower_pa: float, cap_pa: float,
@@ -338,7 +380,9 @@ def _utility_upper(mass: float, pressure_lower_pa: float, cap_pa: float,
 
 def _adaptive_result(ranked, initial_k, outcomes, trigger, pruned, lower, upper, cap_pa,
                      selected, certified, reason, budget_exhausted, unresolved,
-                     escalated, first_pass_calls, first_pass_budget):
+                     escalated, first_pass_calls, first_pass_budget,
+                     pressure_tie_checked=(), pressure_tie_unresolved=(),
+                     pressure_tie_resolved=True):
     feasible = tuple(a for a in ranked if a in outcomes and
                      float(outcomes[a].peak_pa) <= cap_pa)
     verified = tuple(a for a in ranked if a in outcomes)
@@ -358,4 +402,7 @@ def _adaptive_result(ranked, initial_k, outcomes, trigger, pruned, lower, upper,
         full_menu=len(verified)==len(ranked), reason=reason,
         certified=certified, solver_budget_exhausted=budget_exhausted,
         unresolved=tuple(unresolved), escalated=tuple(escalated),
-        first_pass_calls=min(first_pass_calls, first_pass_budget))
+        first_pass_calls=min(first_pass_calls, first_pass_budget),
+        pressure_tie_checked=tuple(pressure_tie_checked),
+        pressure_tie_unresolved=tuple(pressure_tie_unresolved),
+        pressure_tie_resolved=pressure_tie_resolved)

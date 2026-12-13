@@ -133,7 +133,9 @@ def same_state_case(geo,gid,cohort,operators,wells_per_operator,layout,spec,tr,m
                     stages,shortlist_size,cap,damage,positive_rate,pipe_multiple,batch_size,
                     adaptive_margins=None,adaptive_support=None,
                     adaptive_solver_budget_fraction=.15,adaptive_min_solver_calls=2,
-                    adaptive_hard_solver_budget_fraction=None):
+                    adaptive_hard_solver_budget_fraction=None,
+                    adaptive_pressure_tie_tolerance_pa=50_000.,
+                    adaptive_max_pressure_tie_checks=2):
     solver,seconds,inputs,actions,requests,rates,sites=make_case(
         geo,operators,wells_per_operator,layout,spec,positive_rate,pipe_multiple)
     mass_by_operator=rates*seconds*solver.cfg.rho_co2_kg_m3
@@ -222,7 +224,9 @@ def same_state_case(geo,gid,cohort,operators,wells_per_operator,layout,spec,tr,m
                 lambda j:full_data[j][1],
                 out_of_support=is_ood,max_solver_calls=solver_budget,
                 max_total_solver_calls=hard_budget,
-                damage_per_mpa2=damage)
+                damage_per_mpa2=damage,
+                pressure_tie_tolerance_pa=adaptive_pressure_tie_tolerance_pa,
+                max_pressure_tie_checks=adaptive_max_pressure_tie_checks)
             adaptive_solver_s=sum(full_data[j][3] for j in adaptive.verified)
             if adaptive.selected is not None and exact is not None:
                 adaptive_gap=(full_data[exact][1].score-full_data[adaptive.selected][1].score)
@@ -280,6 +284,15 @@ def same_state_case(geo,gid,cohort,operators,wells_per_operator,layout,spec,tr,m
                 adaptive_calibrated_actions=len(actions) if bounds_used else 0,
                 adaptive_false_infeasible=sum(bounds_used and lower_map[j]>cap and true[j]<=cap
                     for j in range(len(actions))),
+                adaptive_false_safe_recommendations=sum(
+                    adaptive_choice==j and j not in adaptive.verified and bounds_used and
+                    upper_map[j]<=cap and true[j]>cap for j in range(len(actions))),
+                adaptive_selected_unsafe=(adaptive_choice is not None and true[adaptive_choice]>cap),
+                adaptive_selected_solver_checked=(adaptive_choice in adaptive.verified
+                    if adaptive_choice is not None else False),
+                adaptive_pressure_tie_checks=len(adaptive.pressure_tie_checked),
+                adaptive_pressure_tie_unresolved=len(adaptive.pressure_tie_unresolved),
+                adaptive_pressure_tie_resolved=adaptive.pressure_tie_resolved,
                 adaptive_missed_better_feasible=sum(
                     true[j]<=cap and (adaptive_choice is None or
                     full_data[j][1].score>full_data[adaptive_choice][1].score+1e-7)
@@ -299,6 +312,7 @@ def same_state_case(geo,gid,cohort,operators,wells_per_operator,layout,spec,tr,m
                 adaptive_checked=(adaptive is not None and j in adaptive.verified),
                 adaptive_bounds_used=(adaptive is not None and bounds_used),
                 adaptive_trigger=(dict(adaptive.trigger_by_action).get(j) if adaptive is not None else None),
+                adaptive_selected_action=(adaptive.selected==j if adaptive is not None else False),
                 adaptive_pressure_lower_mpa=(dict(adaptive.pressure_lower_pa).get(j, np.nan)/1e6
                     if adaptive is not None else np.nan),
                 adaptive_pressure_upper_mpa=(dict(adaptive.pressure_upper_pa).get(j, np.nan)/1e6
@@ -347,7 +361,8 @@ def run(data_dir,out,config,tr,members,device,cohorts=("friendly","challenging",
         pipe_multiple=2.,batch_size=32,exclude=DEFAULT_TEST_EXCLUSIONS,
         split="test",adaptive_margins=None,adaptive_support=None,
         adaptive_solver_budget_fraction=.15,adaptive_min_solver_calls=2,
-        adaptive_hard_solver_budget_fraction=None):
+        adaptive_hard_solver_budget_fraction=None,
+        adaptive_pressure_tie_tolerance_pa=50_000.,adaptive_max_pressure_tie_checks=2):
     if per_cohort<1 or not 1<=stages<=6 or not 0<positive_rate<=1 or pipe_multiple<=0 or batch_size<1:
         raise ValueError("Invalid sampling, horizon, rate, capacity, or batch size")
     if any(n not in (2,4,8) for n in operators) or any(n<1 for n in well_counts):
@@ -391,7 +406,9 @@ def run(data_dir,out,config,tr,members,device,cohorts=("friendly","challenging",
                         adaptive_margins=adaptive_margins,adaptive_support=adaptive_support,
                         adaptive_solver_budget_fraction=adaptive_solver_budget_fraction,
                         adaptive_min_solver_calls=adaptive_min_solver_calls,
-                        adaptive_hard_solver_budget_fraction=adaptive_hard_solver_budget_fraction)
+                        adaptive_hard_solver_budget_fraction=adaptive_hard_solver_budget_fraction,
+                        adaptive_pressure_tie_tolerance_pa=adaptive_pressure_tie_tolerance_pa,
+                        adaptive_max_pressure_tie_checks=adaptive_max_pressure_tie_checks)
             except (FloatingPointError,RuntimeError) as error:
                 failures.append(dict(cohort=cohort,geology=gid,operators=n,wells_per_operator=w,
                                      layout=layout,error=str(error)))
@@ -552,7 +569,9 @@ def run_adaptive_solver_audit(data_dir,out,config,tr,members,device,
         operators=(2,4,8),well_counts=(1,2),layouts=("spread","clustered"),
         max_wells=8,stages=2,shortlist_size=3,cap=5e6,damage=1.,positive_rate=.5,
         pipe_multiple=2.,batch_size=32,adaptive_solver_budget_fraction=.15,
-        adaptive_min_solver_calls=2,adaptive_hard_solver_budget_fraction=None):
+        adaptive_min_solver_calls=2,adaptive_hard_solver_budget_fraction=None,
+        adaptive_pressure_tie_tolerance_pa=50_000.,adaptive_max_pressure_tie_checks=2,
+        additional_test_exclusions=()):
     """Calibrate on validation geologies, then test one frozen policy on held-out cases."""
     out.mkdir(parents=True,exist_ok=True)
     calibration_out=out/"validation_calibration"
@@ -611,8 +630,9 @@ def run_adaptive_solver_audit(data_dir,out,config,tr,members,device,
     print("Calibration multipliers:",json.dumps(margin_json,sort_keys=True),flush=True)
 
     requested_test_geologies=test_geologies_per_cohort
+    test_exclusions=tuple(sorted(set(DEFAULT_TEST_EXCLUSIONS)|set(map(int,additional_test_exclusions))))
     available_test_geologies=eligible_geology_counts(
-        tr,data_dir,cohorts,exclude=DEFAULT_TEST_EXCLUSIONS,split="test")
+        tr,data_dir,cohorts,exclude=test_exclusions,split="test")
     test_geologies_per_cohort=min(requested_test_geologies,
                                   min(available_test_geologies.values()))
     if test_geologies_per_cohort<1:
@@ -633,7 +653,10 @@ def run_adaptive_solver_audit(data_dir,out,config,tr,members,device,
         batch_size=batch_size,split="test",adaptive_margins=margins,adaptive_support=support,
         adaptive_solver_budget_fraction=adaptive_solver_budget_fraction,
         adaptive_min_solver_calls=adaptive_min_solver_calls,
-        adaptive_hard_solver_budget_fraction=adaptive_hard_solver_budget_fraction)
+        adaptive_hard_solver_budget_fraction=adaptive_hard_solver_budget_fraction,
+        adaptive_pressure_tie_tolerance_pa=adaptive_pressure_tie_tolerance_pa,
+        adaptive_max_pressure_tie_checks=adaptive_max_pressure_tie_checks,
+        exclude=test_exclusions)
     calibration_meta=cal_meta
     test_meta=json.loads((test_out/"scenario.json").read_text(encoding="utf-8"))
     cal_ids={(str(c),int(g)) for c,g in calibration_meta["cohort_geology"]}

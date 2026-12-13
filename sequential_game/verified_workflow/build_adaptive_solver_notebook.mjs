@@ -31,7 +31,7 @@ replaceSource(0, `# Surrogate-first adaptive solver audit
 
 Calibrate pressure intervals on validation geologies, then test the frozen policy on separate test geologies. The full simulator runs as an offline reference on each tested state; it does not make the adaptive policy call the solver for every action. Adaptive calls are counted only for actions that the policy would check.
 
-The policy accepts clear supported decisions from the surrogate and calibrated bounds. For uncertain cases it checks only actions that could change feasibility or payoff, escalating past a small first-pass budget only while uncertainty remains. A hard-budget stop is explicitly uncertified. This is a two-stage empirical audit, not a physical safety certification.`);
+The policy accepts clear supported decisions from the surrogate and calibrated bounds. For uncertain cases it checks only actions that could change feasibility or payoff, escalating past a small first-pass budget only while uncertainty remains. A hard-budget stop is explicitly uncertified. This is a six-stage (180-day) empirical audit, not a physical safety certification.`);
 
 const originalSetup = notebook.cells[2].source;
 replaceSource(2, Array.isArray(originalSetup) ? originalSetup.join("\n") : originalSetup);
@@ -47,7 +47,7 @@ OPERATOR_COUNTS = [2, 4, 8]
 WELLS_PER_OPERATOR = [1, 2]
 MAX_TOTAL_WELLS = 8
 LAYOUTS = ["spread", "clustered"]
-STAGES = 2
+STAGES = 6  # six 30-day stages; 180-day rollout
 TOP_K = 3
 CAP_MPA = 5.0
 DAMAGE_PER_MPA2 = 1.0
@@ -197,7 +197,7 @@ replaceSource(5, `## What the run does
 
 1. **Validation calibration:** For each of five geology cohorts, it samples 10 validation geologies. It runs the full 256-action, eight-operator menu for two stages on a baseline Top-3 reachable path. It measures each seed model's peak-pressure disagreement and actual solver residual, then fits one-sided, geology-level split-conformal pressure bounds. Ten geologies are the minimum scale used for a finite 90% conformal rank here; this remains empirical calibration. If a matching completed calibration already exists in /kaggle/working/co2_adaptive_solver_audit/validation_calibration, the notebook validates its dataset/checkpoint hashes and scenario settings, then reuses it instead of repeating the long solver phase.
 2. **Geology support check:** It records log-permeability percentiles/spread and porosity summaries for each calibration geology. If a test geology falls outside those descriptor ranges, the calibrated pressure intervals are not used to rule actions out. The policy still checks actions progressively instead of automatically solving the whole menu.
-3. **Held-out test:** It requests up to 10 test geologies per cohort and automatically uses the same count across cohorts, limited by the cohort with the fewest eligible geologies after prior-test exclusions. In the last run, Friendly had 9 eligible geologies, so this run uses 9 in each cohort. It crosses 2, 4 and 8 operators, one or two wells per operator, spread and clustered layouts, and two sequential stages. The full solver runs as an offline oracle. Adaptive calls are counted separately; each next stage follows the adaptive action, using the solver state only when that action was checked and the projected surrogate state otherwise.
+3. **Held-out test:** It requests up to 10 test geologies per cohort and automatically uses the same count across cohorts, limited by the cohort with the fewest eligible geologies after prior-test exclusions. In the last run, Friendly had 9 eligible geologies, so this run uses 9 in each cohort. It crosses 2, 4 and 8 operators, one or two wells per operator, spread and clustered layouts, and six sequential stages. The full solver runs as an offline oracle. Adaptive calls are counted separately; each next stage follows the adaptive action, using the solver state only when that action was checked and the projected surrogate state otherwise.
 
 ## The adaptive trigger
 
