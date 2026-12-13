@@ -157,6 +157,15 @@ forced = adaptive_decide([0,1,2], 1, 5e6, {0:10.,1:20.,2:2.},
     lambda a:(full_checked.append(a) or smoke_outcomes[a]), force_full=True,
     force_full_reason="test_out_of_domain")
 assert forced.full_menu and set(full_checked) == {0,1,2}
+from retest import predicted_successor_state
+state_fields = ("p_pa", "sg_mobile", "sg_trapped", "sg_max", "c_dissolved_kg_m3")
+smoke_previous_state = {key:np.zeros((2,2),dtype=np.float32) for key in state_fields}
+smoke_previous_state.update(time_s=30.0, injected_co2_kg=4.0)
+smoke_predicted_fields = {key:np.zeros((1,2,2),dtype=np.float32) for key in state_fields}
+smoke_successor = predicted_successor_state(smoke_predicted_fields, 0,
+    smoke_previous_state, 60.0, 2.5)
+assert smoke_successor["time_s"] == 90.0 and smoke_successor["injected_co2_kg"] == 6.5
+assert set(state_fields).issubset(smoke_successor)
 print("Adaptive policy smoke checks passed.")
 if DEVICE.type != "cuda":
     raise RuntimeError("Enable one Kaggle GPU before starting the long audit.")
