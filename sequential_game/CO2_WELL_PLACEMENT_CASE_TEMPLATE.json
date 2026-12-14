@@ -1,0 +1,108 @@
+{
+  "schema_version": 1,
+  "case_name": "REPLACE_WITH_PROJECT_OR_SCENARIO_NAME",
+  "purpose": "placement_only",
+  "evidence_status": "scenario_template_not_yet_project_calibrated",
+  "provenance": {
+    "prepared_by": "",
+    "reviewer": "",
+    "date": "",
+    "source_documents": [],
+    "geology_dataset_path": "",
+    "geology_dataset_config_sha256": ""
+  },
+  "geology": {
+    "cohorts": ["friendly", "intermediate", "challenging", "tarbert", "upper_ness"],
+    "scenario_weights": null,
+    "weight_justification": null,
+    "weight_source": null,
+    "report_unweighted_cohort_results": true,
+    "heldout_split": "test",
+    "holdout_unit": "whole_geology",
+    "spe10_slice_manifest": [],
+    "synthetic_generator_version": null,
+    "synthetic_seed_manifest": []
+  },
+  "grid_and_sites": {
+    "coordinate_convention": "(z_index, x_index); origin and axis direction must be documented",
+    "orientation_description": null,
+    "physical_extent_and_units": null,
+    "candidate_sites": [],
+    "candidate_site_fields": [
+      "site_id", "z_index", "x_index", "owner_or_unit", "right_status",
+      "access_status", "access_cost", "source_and_date"
+    ],
+    "minimum_spacing_ft": null,
+    "maximum_total_wells": null,
+    "maximum_wells_per_operator": null,
+    "allowed_operator_count": null,
+    "site_menu_randomization_seed": null,
+    "randomized_location_replicates": null,
+    "location_holdout_rule": null
+  },
+  "operations": {
+    "operating_stages": null,
+    "stage_duration_days": null,
+    "closure_monitoring_stages": null,
+    "injection_rate_m3_s_per_well": null,
+    "maximum_rate_m3_s_per_well": null,
+    "maximum_total_rate_m3_s": null,
+    "maximum_injected_mass_kg": null,
+    "pipeline_capacity_kg_per_stage": null,
+    "pipeline_source_supply_kg_per_stage": null,
+    "pipeline_dispatch_rule": null,
+    "pipeline_sharing_rule_source": null,
+    "pipeline_tariff_per_kg": null,
+    "pipeline_resource_cost_per_kg": null,
+    "drilling_cost_per_well": null,
+    "operating_cost_per_well_stage": null,
+    "commissioning_lead_stages": null,
+    "closure_cost_per_well": null,
+    "abandonment_or_plugging_obligation": null,
+    "currency_and_cost_basis_year": null,
+    "discount_rate_or_factor": null
+  },
+  "pressure": {
+    "limit_pa": null,
+    "limit_source_and_jurisdiction": null,
+    "metric": "absolute_pressure_or_buildup_REQUIRED",
+    "initial_pressure_datum_pa": null,
+    "pressure_observation_point_or_domain_max": null,
+    "during_stage_limit_check": "required_for_safety_claim; current solver reports stage-end fields",
+    "pressure_cost_model": null
+  },
+  "monitoring": {
+    "included": false,
+    "sensor_locations": [],
+    "measurement_types_and_units": [],
+    "noise_likelihood": null,
+    "missing_data_process": null,
+    "sampling_schedule": null,
+    "sensor_failure_model": null,
+    "monitoring_cost_per_stage": null,
+    "observation_sharing_rule": null,
+    "bayesian_learning_enabled": false,
+    "likelihood_reference_or_calibration": null
+  },
+  "surrogate_evaluation": {
+    "randomized_location_solver_trajectories": null,
+    "training_geology_ids": [],
+    "validation_geology_ids": [],
+    "heldout_geology_ids": [],
+    "heldout_location_ids": [],
+    "split_frozen_before_model_selection": false,
+    "solver_and_surrogate_version_hashes": []
+  },
+  "model_scope": {
+    "placement_only": true,
+    "control_optimization_included": false,
+    "current_solver_geometry": "2D x-z cross-section",
+    "operation_through_closure_implemented": false,
+    "limitations_to_disclose": [
+      "The current CO2 solver is a simplified x-z model, not a site-calibrated full-field simulator.",
+      "The current placement runner evaluates a one-stage placement game; multi-stage drilling and closure need a trajectory-level game implementation.",
+      "No monitoring likelihood or Bayesian belief update is inferred unless explicitly supplied and validated.",
+      "No geological scenario probabilities are presumed."
+    ]
+  }
+}

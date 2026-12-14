@@ -34,7 +34,42 @@ Calibrate pressure intervals on validation geologies, then test the frozen polic
 The policy accepts clear supported decisions from the surrogate and calibrated bounds. For uncertain cases it checks only actions that could change feasibility or payoff, escalating past a small first-pass budget only while uncertainty remains. A hard-budget stop is explicitly uncertified. This is a six-stage (180-day) empirical audit, not a physical safety certification.`);
 
 const originalSetup = notebook.cells[2].source;
-replaceSource(2, Array.isArray(originalSetup) ? originalSetup.join("\n") : originalSetup);
+let setupText = Array.isArray(originalSetup) ? originalSetup.join("\n") : originalSetup;
+setupText = setupText.replace(
+`preferred = [p for p in data_candidates if p.name == 'co2_multiwell_v1']
+if len(preferred) == 1:
+    DATA_DIR = preferred[0]
+elif len(data_candidates) == 1:
+    DATA_DIR = data_candidates[0]
+else:
+    print('Matching aggregate-well CO2 datasets:')
+    for p in data_candidates:
+        print(' -', p)
+    raise RuntimeError('Attach one matching co2_multiwell_v1 dataset.')`,
+`fresh_candidates = []
+for p in data_candidates:
+    try:
+        meta = json.loads((p / 'dataset_config.json').read_text(encoding='utf-8'))
+        if int(meta.get('fresh_test_geologies', {}).get('geologies_per_cohort', 0)) >= 30:
+            fresh_candidates.append(p)
+    except Exception:
+        pass
+if len(fresh_candidates) == 1:
+    DATA_DIR = fresh_candidates[0]
+elif len(fresh_candidates) > 1:
+    raise RuntimeError(f'Attach only one fresh-geology dataset; found {fresh_candidates}')
+else:
+    preferred = [p for p in data_candidates if p.name == 'co2_multiwell_v1']
+    if len(preferred) == 1:
+        DATA_DIR = preferred[0]
+    elif len(data_candidates) == 1:
+        DATA_DIR = data_candidates[0]
+    else:
+        print('Matching aggregate-well CO2 datasets:')
+        for p in data_candidates:
+            print(' -', p)
+        raise RuntimeError('Attach the fresh-geology dataset output from CO2_FRESH_GEOLOGY_BUILD_KAGGLE.ipynb.')`);
+replaceSource(2, setupText);
 
 replaceSource(1, `from pathlib import Path
 
@@ -66,9 +101,9 @@ TEST_PROFILE_CALLS_PER_GEOLOGY = STAGES * len(LAYOUTS) * sum(
     2**n for n in OPERATOR_COUNTS for w in WELLS_PER_OPERATOR if n*w <= MAX_TOTAL_WELLS)
 TEST_CALLS_UPPER = len(COHORTS_TO_TEST) * TEST_GEOLOGIES_PER_COHORT * TEST_PROFILE_CALLS_PER_GEOLOGY
 print(f"Upper-bound exhaustive reference calls: {CALIBRATION_CALLS_UPPER + TEST_CALLS_UPPER:,} "
-      f"plus Top-{TOP_K} replay calls. The previous T4 run took 94 minutes for calibration; "
-      f"budget roughly 3–4 hours for the held-out phase at current scale (about 4.5–5.5 hours "
-      f"for a clean run). A matching saved validation calibration is reused automatically.")`);
+      f"plus Top-{TOP_K} replay calls. With 30 test geologies per cohort and six stages, "
+      f"budget about 8 hours for the held-out phase and 12–14 hours for a clean run on a T4. "
+      f"A matching saved six-stage validation calibration is reused automatically.")`);
 
 const sources = Object.fromEntries(Object.entries(sourceFiles).map(([name, sourcePath]) => [
   name,
