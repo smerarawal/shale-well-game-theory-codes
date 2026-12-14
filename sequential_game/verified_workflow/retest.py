@@ -7,6 +7,7 @@ import hashlib
 
 import numpy as np
 import pandas as pd
+from scipy.stats import beta as beta_distribution
 
 from co2_xz_solver import CO2XZConfig,CO2XZSolver,initial_state
 from decision import SolverOutcome,decide
@@ -481,6 +482,17 @@ def _json_safe_margin(margin):
         "alpha":margin.alpha,"spread_floor_pa":margin.spread_floor_pa}
 
 
+def _binomial_interval(successes,total,confidence=.95):
+    """Two-sided exact Clopper-Pearson interval for a geology-level rate."""
+    successes,total=int(successes),int(total)
+    if total<=0:
+        return (float("nan"),float("nan"))
+    tail=(1.-confidence)/2.
+    lower=0. if successes==0 else float(beta_distribution.ppf(tail,successes,total-successes+1))
+    upper=1. if successes==total else float(beta_distribution.ppf(1.-tail,successes+1,total-successes))
+    return lower,upper
+
+
 def _load_calibration_support(layouts_path):
     layouts=json.loads(layouts_path.read_text(encoding="utf-8"))
     grouped={}
@@ -578,6 +590,19 @@ def run_adaptive_solver_audit(data_dir,out,config,tr,members,device,
     test_out=out/"heldout_test"
     calibration_out.mkdir(parents=True,exist_ok=True)
     test_out.mkdir(parents=True,exist_ok=True)
+    # Fail fast before the expensive validation solver sweep if a fresh test
+    # sample of the requested size cannot be formed from heldout geologies.
+    requested_test_geologies=test_geologies_per_cohort
+    test_exclusions=tuple(sorted(set(DEFAULT_TEST_EXCLUSIONS)|set(map(int,additional_test_exclusions))))
+    available_test_geologies=eligible_geology_counts(
+        tr,data_dir,cohorts,exclude=test_exclusions,split="test")
+    insufficient={c:n for c,n in available_test_geologies.items()
+                   if n<requested_test_geologies}
+    if insufficient:
+        raise ValueError("Fresh heldout geology requirement not met; no solver run started. "
+            f"Need {requested_test_geologies} unused geologies per cohort after exclusions; "
+            f"available={available_test_geologies}. Add independently generated and solver-labeled "
+            "geologies to the test split, recording seeds and SPE10 slice IDs/buffers.")
     cache_valid,cache_reason=_validation_calibration_cache_valid(
         calibration_out,out,data_dir,config,members,cohorts,
         calibration_geologies_per_cohort,stages,shortlist_size,cap,damage,
@@ -623,24 +648,15 @@ def run_adaptive_solver_audit(data_dir,out,config,tr,members,device,
         "adaptive_solver_policy":{"first_pass_budget_fraction":adaptive_solver_budget_fraction,
             "minimum_first_pass_calls":adaptive_min_solver_calls,
             "hard_total_budget_fraction":adaptive_hard_solver_budget_fraction,
+            "pressure_tie_tolerance_pa":adaptive_pressure_tie_tolerance_pa,
+            "maximum_pressure_tie_checks":adaptive_max_pressure_tie_checks,
             "escalation":"only unresolved actions whose possible payoff can change the selected decision"},
-        "scope":"N=8, one well per operator, spread layout; two-stage baseline-reachable trajectories",
+        "scope":f"N=8, one well per operator, spread layout; {stages}-stage baseline-reachable trajectories",
         "warning":"Empirical geology-level calibration. It is not a formal physical safety guarantee."}
     (out/"adaptive_calibration.json").write_text(json.dumps(calibration_report,indent=2),encoding="utf-8")
     print("Calibration multipliers:",json.dumps(margin_json,sort_keys=True),flush=True)
 
-    requested_test_geologies=test_geologies_per_cohort
-    test_exclusions=tuple(sorted(set(DEFAULT_TEST_EXCLUSIONS)|set(map(int,additional_test_exclusions))))
-    available_test_geologies=eligible_geology_counts(
-        tr,data_dir,cohorts,exclude=test_exclusions,split="test")
-    test_geologies_per_cohort=min(requested_test_geologies,
-                                  min(available_test_geologies.values()))
-    if test_geologies_per_cohort<1:
-        raise ValueError(f"No eligible held-out test geologies after exclusions: {available_test_geologies}")
-    if test_geologies_per_cohort<requested_test_geologies:
-        print(f"Requested {requested_test_geologies} held-out geologies per cohort; "
-              f"using {test_geologies_per_cohort} to match availability across cohorts. "
-              f"Eligible counts: {available_test_geologies}",flush=True)
+    test_geologies_per_cohort=requested_test_geologies
     for pattern in ("action_menu_*.csv","state_results.csv","scaling_summary.csv",
                     "layouts.json","scenario.json","incomplete_cases.csv"):
         for stale in test_out.glob(pattern):
@@ -699,6 +715,15 @@ def run_adaptive_solver_audit(data_dir,out,config,tr,members,device,
                 float(np.mean(geology_coverage)) if geology_coverage else 0.0),
             false_infeasible=int(false_infeasible.sum()),out_of_support_action_rows=int(ood.sum())))
     cohort_coverage=pd.DataFrame(coverage_rows)
+    # Confidence intervals use independent geology outcomes, not thousands of
+    # correlated action rows from the same geology.
+    for row in coverage_rows:
+        passed=int(round(row["fully_covered_supported_geology_fraction"]*row["supported_geologies"]))
+        lo,hi=_binomial_interval(passed,row["supported_geologies"])
+        row["fully_covered_geologies"]=passed
+        row["geology_coverage_ci95_lower"]=lo
+        row["geology_coverage_ci95_upper"]=hi
+    cohort_coverage=pd.DataFrame(coverage_rows)
     cohort_coverage.to_csv(out/"adaptive_test_coverage_by_cohort.csv",index=False)
     trigger_rows=[]
     for cohort,frame in action_rows.groupby("cohort"):
@@ -715,14 +740,33 @@ def run_adaptive_solver_audit(data_dir,out,config,tr,members,device,
             action_rows.solver_peak_mpa<=action_rows.adaptive_pressure_upper_mpa)
     action_coverage=float(within[bounds_rows].mean()) if bounds_rows.any() else 0.0
     geology_coverage=[]
+    geology_coverage_rows=[]
     for _key,frame in action_rows.groupby(["cohort","geology"]):
         used=frame.adaptive_bounds_used.fillna(False).astype(bool)
         if not used.any():
             continue
         within=(frame.adaptive_pressure_lower_mpa<=frame.solver_peak_mpa)&(
                 frame.solver_peak_mpa<=frame.adaptive_pressure_upper_mpa)
-        geology_coverage.append(bool(within[used].all()))
+        covered=bool(within[used].all())
+        geology_coverage.append(covered)
+        residual=(frame.solver_peak_mpa-frame.neural_peak_mpa)
+        geology_coverage_rows.append(dict(cohort=str(_key[0]),geology=int(_key[1]),
+            bounds_used_actions=int(used.sum()),all_bounds_covered=covered,
+            max_underprediction_mpa=float(residual.max()),
+            max_overprediction_mpa=float((-residual).max()),
+            max_interval_miss_below_mpa=float(np.maximum(
+                frame.adaptive_pressure_lower_mpa-frame.solver_peak_mpa,0.).max()),
+            max_interval_miss_above_mpa=float(np.maximum(
+                frame.solver_peak_mpa-frame.adaptive_pressure_upper_mpa,0.).max())))
     coverage=float(np.mean(geology_coverage)) if geology_coverage else 0.0
+    pd.DataFrame(geology_coverage_rows).to_csv(out/"geology_level_coverage_and_residuals.csv",index=False)
+    coverage_ci=_binomial_interval(sum(geology_coverage),len(geology_coverage),.95)
+    cohort_coverage_ci={}
+    for cohort,frame in pd.DataFrame(geology_coverage_rows).groupby("cohort"):
+        ci=_binomial_interval(int(frame.all_bounds_covered.sum()),len(frame),.95)
+        cohort_coverage_ci[str(cohort)]={"covered_geologies":int(frame.all_bounds_covered.sum()),
+            "total_geologies":len(frame),"coverage":float(frame.all_bounds_covered.mean()),
+            "ci95_lower":ci[0],"ci95_upper":ci[1]}
     minimum_cohort_coverage=float(cohort_coverage.fully_covered_supported_geology_fraction.min())
     false_infeasible=int(states.adaptive_false_infeasible.sum())
     missed=int(states.adaptive_missed_better_feasible.sum())
@@ -744,6 +788,8 @@ def run_adaptive_solver_audit(data_dir,out,config,tr,members,device,
         "eligible_test_geologies_by_cohort":available_test_geologies,
         "validation_test_geology_overlap":overlap,
         "test_geology_family_coverage":coverage,"test_action_interval_coverage":action_coverage,
+        "test_geology_family_coverage_ci95":{"lower":coverage_ci[0],"upper":coverage_ci[1]},
+        "cohort_geology_coverage_with_ci95":cohort_coverage_ci,
         "minimum_cohort_geology_family_coverage":minimum_cohort_coverage,
         "target_geology_family_coverage":1-calibration_alpha,
         "false_infeasible_actions":false_infeasible,"missed_better_feasible_actions":missed,
