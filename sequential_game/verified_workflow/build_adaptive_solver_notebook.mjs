@@ -40,7 +40,7 @@ replaceSource(1, `from pathlib import Path
 
 COHORTS_TO_TEST = ["friendly", "intermediate", "challenging", "tarbert", "upper_ness"]
 CALIBRATION_GEOLOGIES_PER_COHORT = 10
-TEST_GEOLOGIES_PER_COHORT = 10
+TEST_GEOLOGIES_PER_COHORT = 30  # target for 90% coverage with 95% one-sided confidence if no failures
 CALIBRATION_ALPHA = 0.10
 MIN_CALIBRATION_GEOLOGIES = 9
 OPERATOR_COUNTS = [2, 4, 8]
@@ -54,6 +54,8 @@ DAMAGE_PER_MPA2 = 1.0
 ADAPTIVE_FIRST_PASS_FRACTION = 0.15
 ADAPTIVE_MIN_FIRST_PASS_CALLS = 2
 ADAPTIVE_HARD_TOTAL_FRACTION = None  # None: continue only decision-critical checks until resolved
+PRESSURE_TIE_TOLERANCE_MPA = 0.05
+MAX_PRESSURE_TIE_CHECKS = 256  # exact solver resolves every material equal-payoff pressure tie
 POSITIVE_RATE_FRACTION = 0.5
 SHARED_PIPELINE_RATE_MULTIPLE = 2.0
 INFERENCE_BATCH = 32
@@ -185,7 +187,9 @@ summary, verdict = adaptive_retest.run_adaptive_solver_audit(
     pipe_multiple=SHARED_PIPELINE_RATE_MULTIPLE, batch_size=INFERENCE_BATCH,
     adaptive_solver_budget_fraction=ADAPTIVE_FIRST_PASS_FRACTION,
     adaptive_min_solver_calls=ADAPTIVE_MIN_FIRST_PASS_CALLS,
-    adaptive_hard_solver_budget_fraction=ADAPTIVE_HARD_TOTAL_FRACTION)
+    adaptive_hard_solver_budget_fraction=ADAPTIVE_HARD_TOTAL_FRACTION,
+    adaptive_pressure_tie_tolerance_pa=PRESSURE_TIE_TOLERANCE_MPA*1e6,
+    adaptive_max_pressure_tie_checks=MAX_PRESSURE_TIE_CHECKS)
 display(summary.round(4))
 archive = shutil.make_archive("/kaggle/working/co2_adaptive_solver_audit_results", "zip",
                               root_dir=ADAPTIVE_AUDIT_OUT)
