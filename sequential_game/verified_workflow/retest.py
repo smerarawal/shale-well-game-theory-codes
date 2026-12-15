@@ -363,7 +363,8 @@ def run(data_dir,out,config,tr,members,device,cohorts=("friendly","challenging",
         split="test",adaptive_margins=None,adaptive_support=None,
         adaptive_solver_budget_fraction=.15,adaptive_min_solver_calls=2,
         adaptive_hard_solver_budget_fraction=None,
-        adaptive_pressure_tie_tolerance_pa=50_000.,adaptive_max_pressure_tie_checks=2):
+        adaptive_pressure_tie_tolerance_pa=50_000.,adaptive_max_pressure_tie_checks=2,
+        resume=False):
     if per_cohort<1 or not 1<=stages<=6 or not 0<positive_rate<=1 or pipe_multiple<=0 or batch_size<1:
         raise ValueError("Invalid sampling, horizon, rate, capacity, or batch size")
     if any(n not in (2,4,8) for n in operators) or any(n<1 for n in well_counts):
@@ -397,10 +398,57 @@ def run(data_dir,out,config,tr,members,device,cohorts=("friendly","challenging",
                   adaptive_hard_solver_budget_fraction=adaptive_hard_solver_budget_fraction,
                   adaptive_escalation="verify only unresolved payoff-relevant actions; stop when certified",
                   scope="same settings and geography, oracle on verified policy states, binary requested rates")
-    (out/"scenario.json").write_text(json.dumps(metadata,indent=2),encoding="utf-8")
+    scenario_path=out/"scenario.json"
+    existing_cases=set()
+    if resume:
+        if not scenario_path.is_file():
+            raise ValueError(f"Cannot resume without the original scenario manifest: {scenario_path}")
+        saved=json.loads(scenario_path.read_text(encoding="utf-8"))
+        expected=json.loads(json.dumps(metadata))
+        compare_keys=("split","cohort_geology","excluded_previously_used_ids","grid","solver",
+                      "horizon","cap_pa","positive_rate_fraction","field_pipeline_multiple_of_rate",
+                      "damage_per_mpa2","shortlist","adaptive_solver_policy","geology_support_guard",
+                      "adaptive_solver_budget_fraction","adaptive_min_solver_calls",
+                      "adaptive_hard_solver_budget_fraction")
+        mismatches=[key for key in compare_keys if saved.get(key)!=expected.get(key)]
+        if mismatches:
+            raise ValueError("Refusing to mix resumed cases with different settings: "
+                             + ", ".join(mismatches))
+        state_path=out/"state_results.csv"
+        if state_path.is_file():
+            rows=pd.read_csv(state_path).to_dict("records")
+        failure_path=out/"incomplete_cases.csv"
+        if failure_path.is_file():
+            failures=pd.read_csv(failure_path).to_dict("records")
+        geo_lookup={(cohort,gid):geo for cohort,gid,geo in sampled}
+        for path in sorted(out.glob("action_menu_*.csv")):
+            head=pd.read_csv(path,nrows=1)
+            needed={"cohort","geology","operators","wells_per_operator","layout"}
+            if head.empty or not needed.issubset(head.columns):
+                raise ValueError(f"Cannot identify saved case in {path}")
+            row=head.iloc[0]
+            key=(str(row.cohort),int(row.geology),int(row.operators),
+                 int(row.wells_per_operator),str(row.layout))
+            if key in existing_cases:
+                raise ValueError(f"Duplicate saved action-menu case: {key}")
+            if key[:2] not in geo_lookup or (key[2],key[3],key[4]) not in grid:
+                raise ValueError(f"Saved action menu is outside this scenario: {path.name}")
+            existing_cases.add(key)
+            geo=geo_lookup[key[:2]]
+            sites=well_layout(geo["phi"].shape,key[2],key[3],key[4],spec["spacing"])
+            cells.append(dict(cohort=key[0],geology=key[1],operators=key[2],
+                wells_per_operator=key[3],layout=key[4],sites=sites,
+                geology_descriptor=geology_descriptor(geo)))
+        print(f"Resume enabled: {len(existing_cases)} of {len(sampled)*len(grid)} cases already saved; "
+              f"{len(rows)} stage records loaded.",flush=True)
+    else:
+        (out/"scenario.json").write_text(json.dumps(metadata,indent=2),encoding="utf-8")
     print(f"{len(sampled)*len(grid)} matched layout cases, up to {count_plan} full-menu solver calls",flush=True)
     for cohort,gid,geo in sampled:
         for n,w,layout in grid:
+            case_key=(cohort,int(gid),int(n),int(w),layout)
+            if case_key in existing_cases:
+                continue
             try:
                 case,menu,sites=same_state_case(geo,gid,cohort,n,w,layout,spec,tr,members,device,
                         stages,shortlist_size,cap,damage,positive_rate,pipe_multiple,batch_size,
@@ -417,18 +465,29 @@ def run(data_dir,out,config,tr,members,device,cohorts=("friendly","challenging",
                 print(f"Incomplete {gid} n{n} w{w} {layout}: {error}",flush=True)
                 continue
             rows.extend(case)
-            cells.append(dict(cohort=cohort,geology=gid,operators=n,wells_per_operator=w,
-                              layout=layout,sites=sites,geology_descriptor=geology_descriptor(geo)))
             slug=f"{gid}_n{n}_w{w}_{layout}"
             pd.DataFrame(menu).to_csv(out/f"action_menu_{slug}.csv",index=False)
             pd.DataFrame(rows).to_csv(out/"state_results.csv",index=False)
+            cells.append(dict(cohort=cohort,geology=gid,operators=n,wells_per_operator=w,
+                              layout=layout,sites=sites,geology_descriptor=geology_descriptor(geo)))
+            existing_cases.add(case_key)
+            with (out/"layouts.json").open("w",encoding="utf-8") as file:
+                json.dump(cells,file,indent=2)
+            metadata.update(completed_cases=len(existing_cases),incomplete_cases=len(failures))
+            scenario_path.write_text(json.dumps(metadata,indent=2),encoding="utf-8")
             print(f"{slug}: {len(case)} stages, {sum(r['verified_calls'] for r in case)} verified and "
                   f"{sum(r['full_menu_calls'] for r in case)} full calls; elapsed {(perf_counter()-tick)/60:.1f} min",
                   flush=True)
-    with (out/"layouts.json").open("w",encoding="utf-8") as file:
-        json.dump(cells,file,indent=2)
+    completed_keys={(c["cohort"],int(c["geology"]),int(c["operators"]),
+                     int(c["wells_per_operator"]),c["layout"]) for c in cells}
+    failures=[f for f in failures if (f["cohort"],int(f["geology"]),int(f["operators"]),
+                                      int(f["wells_per_operator"]),f["layout"]) not in completed_keys]
+    if failures:
+        pd.DataFrame(failures).to_csv(out/"incomplete_cases.csv",index=False)
+    else:
+        (out/"incomplete_cases.csv").unlink(missing_ok=True)
     metadata.update(completed_cases=len(cells),incomplete_cases=len(failures))
-    (out/"scenario.json").write_text(json.dumps(metadata,indent=2),encoding="utf-8")
+    scenario_path.write_text(json.dumps(metadata,indent=2),encoding="utf-8")
     if not rows:
         raise RuntimeError("No completed cases. See incomplete_cases.csv")
     data=pd.DataFrame(rows)
@@ -583,7 +642,7 @@ def run_adaptive_solver_audit(data_dir,out,config,tr,members,device,
         pipe_multiple=2.,batch_size=32,adaptive_solver_budget_fraction=.15,
         adaptive_min_solver_calls=2,adaptive_hard_solver_budget_fraction=None,
         adaptive_pressure_tie_tolerance_pa=50_000.,adaptive_max_pressure_tie_checks=2,
-        additional_test_exclusions=()):
+        additional_test_exclusions=(),resume_heldout=False):
     """Calibrate on validation geologies, then test one frozen policy on held-out cases."""
     out.mkdir(parents=True,exist_ok=True)
     calibration_out=out/"validation_calibration"
@@ -657,10 +716,11 @@ def run_adaptive_solver_audit(data_dir,out,config,tr,members,device,
     print("Calibration multipliers:",json.dumps(margin_json,sort_keys=True),flush=True)
 
     test_geologies_per_cohort=requested_test_geologies
-    for pattern in ("action_menu_*.csv","state_results.csv","scaling_summary.csv",
-                    "layouts.json","scenario.json","incomplete_cases.csv"):
-        for stale in test_out.glob(pattern):
-            stale.unlink()
+    if not resume_heldout:
+        for pattern in ("action_menu_*.csv","state_results.csv","scaling_summary.csv",
+                        "layouts.json","scenario.json","incomplete_cases.csv"):
+            for stale in test_out.glob(pattern):
+                stale.unlink()
     print("Phase 2/2: evaluating frozen triggers on held-out test geologies",flush=True)
     summary=run(data_dir,test_out,config,tr,members,device,cohorts=cohorts,
         per_cohort=test_geologies_per_cohort,operators=operators,well_counts=well_counts,
@@ -672,7 +732,7 @@ def run_adaptive_solver_audit(data_dir,out,config,tr,members,device,
         adaptive_hard_solver_budget_fraction=adaptive_hard_solver_budget_fraction,
         adaptive_pressure_tie_tolerance_pa=adaptive_pressure_tie_tolerance_pa,
         adaptive_max_pressure_tie_checks=adaptive_max_pressure_tie_checks,
-        exclude=test_exclusions)
+        exclude=test_exclusions,resume=resume_heldout)
     calibration_meta=cal_meta
     test_meta=json.loads((test_out/"scenario.json").read_text(encoding="utf-8"))
     cal_ids={(str(c),int(g)) for c,g in calibration_meta["cohort_geology"]}

@@ -95,6 +95,7 @@ POSITIVE_RATE_FRACTION = 0.5
 SHARED_PIPELINE_RATE_MULTIPLE = 2.0
 INFERENCE_BATCH = 32
 ADAPTIVE_AUDIT_OUT = Path("/kaggle/working/co2_adaptive_solver_audit")
+RESUME_SAVED_HELDOUT = True  # auto-import saved action menus from an attached partial-output dataset
 
 CALIBRATION_CALLS_UPPER = len(COHORTS_TO_TEST) * CALIBRATION_GEOLOGIES_PER_COHORT * (2**8) * STAGES
 TEST_PROFILE_CALLS_PER_GEOLOGY = STAGES * len(LAYOUTS) * sum(
@@ -207,6 +208,26 @@ print("Adaptive policy smoke checks passed.")
 if DEVICE.type != "cuda":
     raise RuntimeError("Enable one Kaggle GPU before starting the long audit.")
 
+# Restore the checkpointed partial output from the attached Kaggle dataset.
+# Never point the writable output at /kaggle/input; Kaggle inputs are read-only.
+resume_roots = [p.parent for p in INPUT_ROOT.rglob("input_hashes.json")
+    if (p.parent / "heldout_test").is_dir()
+    and (p.parent / "validation_calibration").is_dir()]
+resume_roots = sorted(set(resume_roots))
+RESUME_HELDOUT = False
+if RESUME_SAVED_HELDOUT and resume_roots:
+    if len(resume_roots) != 1:
+        raise RuntimeError(f"Attach exactly one saved partial adaptive audit dataset; found {resume_roots}")
+    source = resume_roots[0]
+    saved_menus = list((source / "heldout_test").glob("action_menu_*.csv"))
+    if not saved_menus:
+        raise RuntimeError(f"Saved audit has no held-out action menus: {source}")
+    print(f"Restoring {len(saved_menus)} held-out action-menu files from {source}")
+    shutil.copytree(source, ADAPTIVE_AUDIT_OUT, dirs_exist_ok=True)
+    RESUME_HELDOUT = True
+elif RESUME_SAVED_HELDOUT:
+    print("No saved partial adaptive audit found in Kaggle inputs; starting a fresh held-out phase.")
+
 import retest as adaptive_retest
 summary, verdict = adaptive_retest.run_adaptive_solver_audit(
     DATA_DIR, ADAPTIVE_AUDIT_OUT, CFG, tr, members, DEVICE,
@@ -224,7 +245,8 @@ summary, verdict = adaptive_retest.run_adaptive_solver_audit(
     adaptive_min_solver_calls=ADAPTIVE_MIN_FIRST_PASS_CALLS,
     adaptive_hard_solver_budget_fraction=ADAPTIVE_HARD_TOTAL_FRACTION,
     adaptive_pressure_tie_tolerance_pa=PRESSURE_TIE_TOLERANCE_MPA*1e6,
-    adaptive_max_pressure_tie_checks=MAX_PRESSURE_TIE_CHECKS)
+    adaptive_max_pressure_tie_checks=MAX_PRESSURE_TIE_CHECKS,
+    resume_heldout=RESUME_HELDOUT)
 display(summary.round(4))
 archive = shutil.make_archive("/kaggle/working/co2_adaptive_solver_audit_results", "zip",
                               root_dir=ADAPTIVE_AUDIT_OUT)
@@ -236,7 +258,7 @@ replaceSource(5, `## What the run does
 
 1. **Validation calibration:** For each of five geology cohorts, it samples 10 validation geologies. It runs the full 256-action, eight-operator menu for two stages on a baseline Top-3 reachable path. It measures each seed model's peak-pressure disagreement and actual solver residual, then fits one-sided, geology-level split-conformal pressure bounds. Ten geologies are the minimum scale used for a finite 90% conformal rank here; this remains empirical calibration. If a matching completed calibration already exists in /kaggle/working/co2_adaptive_solver_audit/validation_calibration, the notebook validates its dataset/checkpoint hashes and scenario settings, then reuses it instead of repeating the long solver phase.
 2. **Geology support check:** It records log-permeability percentiles/spread and porosity summaries for each calibration geology. If a test geology falls outside those descriptor ranges, the calibrated pressure intervals are not used to rule actions out. The policy still checks actions progressively instead of automatically solving the whole menu.
-3. **Held-out test:** It requests up to 10 test geologies per cohort and automatically uses the same count across cohorts, limited by the cohort with the fewest eligible geologies after prior-test exclusions. In the last run, Friendly had 9 eligible geologies, so this run uses 9 in each cohort. It crosses 2, 4 and 8 operators, one or two wells per operator, spread and clustered layouts, and six sequential stages. The full solver runs as an offline oracle. Adaptive calls are counted separately; each next stage follows the adaptive action, using the solver state only when that action was checked and the projected surrogate state otherwise.
+3. **Held-out test:** It targets 30 fresh test geologies per cohort and crosses 2, 4 and 8 operators, one or two wells per operator (subject to the eight-well total), spread and clustered layouts, and six sequential stages. The full solver runs as an offline oracle. Adaptive calls are counted separately; each next stage follows the adaptive action, using the solver state only when that action was checked and the projected surrogate state otherwise. If an attached Kaggle input contains a saved partial audit with the matching scenario and checkpoint hashes, its completed case menus and stage rows are restored and completed cases are skipped. The remaining cases run into a writable Kaggle working folder. The saved partial dataset must remain attached, and the final ZIP should be downloaded when the notebook finishes.
 
 ## The adaptive trigger
 
