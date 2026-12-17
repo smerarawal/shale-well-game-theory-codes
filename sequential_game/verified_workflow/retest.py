@@ -397,6 +397,7 @@ def run(data_dir,out,config,tr,members,device,cohorts=("friendly","challenging",
                   adaptive_min_solver_calls=adaptive_min_solver_calls,
                   adaptive_hard_solver_budget_fraction=adaptive_hard_solver_budget_fraction,
                   adaptive_escalation="verify only unresolved payoff-relevant actions; stop when certified",
+                  case_execution_order="operator_count_first_then_cohort_and_geology",
                   scope="same settings and geography, oracle on verified policy states, binary requested rates")
     scenario_path=out/"scenario.json"
     existing_cases=set()
@@ -444,8 +445,8 @@ def run(data_dir,out,config,tr,members,device,cohorts=("friendly","challenging",
     else:
         (out/"scenario.json").write_text(json.dumps(metadata,indent=2),encoding="utf-8")
     print(f"{len(sampled)*len(grid)} matched layout cases, up to {count_plan} full-menu solver calls",flush=True)
-    for cohort,gid,geo in sampled:
-        for n,w,layout in grid:
+    for n,w,layout in grid:
+        for cohort,gid,geo in sampled:
             case_key=(cohort,int(gid),int(n),int(w),layout)
             if case_key in existing_cases:
                 continue
