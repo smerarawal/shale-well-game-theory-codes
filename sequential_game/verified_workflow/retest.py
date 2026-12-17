@@ -364,7 +364,7 @@ def run(data_dir,out,config,tr,members,device,cohorts=("friendly","challenging",
         adaptive_solver_budget_fraction=.15,adaptive_min_solver_calls=2,
         adaptive_hard_solver_budget_fraction=None,
         adaptive_pressure_tie_tolerance_pa=50_000.,adaptive_max_pressure_tie_checks=2,
-        resume=False):
+        resume=False,max_runtime_seconds=None):
     if per_cohort<1 or not 1<=stages<=6 or not 0<positive_rate<=1 or pipe_multiple<=0 or batch_size<1:
         raise ValueError("Invalid sampling, horizon, rate, capacity, or batch size")
     if any(n not in (2,4,8) for n in operators) or any(n<1 for n in well_counts):
@@ -396,6 +396,7 @@ def run(data_dir,out,config,tr,members,device,cohorts=("friendly","challenging",
                   adaptive_solver_budget_fraction=adaptive_solver_budget_fraction,
                   adaptive_min_solver_calls=adaptive_min_solver_calls,
                   adaptive_hard_solver_budget_fraction=adaptive_hard_solver_budget_fraction,
+                  max_runtime_seconds=max_runtime_seconds,
                   adaptive_escalation="verify only unresolved payoff-relevant actions; stop when certified",
                   case_execution_order="operator_count_first_then_cohort_and_geology",
                   scope="same settings and geography, oracle on verified policy states, binary requested rates")
@@ -445,11 +446,20 @@ def run(data_dir,out,config,tr,members,device,cohorts=("friendly","challenging",
     else:
         (out/"scenario.json").write_text(json.dumps(metadata,indent=2),encoding="utf-8")
     print(f"{len(sampled)*len(grid)} matched layout cases, up to {count_plan} full-menu solver calls",flush=True)
+    budget_stop=False
     for n,w,layout in grid:
         for cohort,gid,geo in sampled:
             case_key=(cohort,int(gid),int(n),int(w),layout)
             if case_key in existing_cases:
                 continue
+            reserve_seconds={2:15*60,4:45*60,8:7*3600}.get(int(n),2*3600)
+            if (max_runtime_seconds is not None and
+                    perf_counter()-tick+reserve_seconds>max_runtime_seconds):
+                budget_stop=True
+                print(f"Stopping before {gid} n{n} w{w} {layout}: "
+                      f"remaining run budget is below the {reserve_seconds/3600:.2f} h "
+                      "case-start reserve. Completed cases are checkpointed.",flush=True)
+                break
             try:
                 case,menu,sites=same_state_case(geo,gid,cohort,n,w,layout,spec,tr,members,device,
                         stages,shortlist_size,cap,damage,positive_rate,pipe_multiple,batch_size,
@@ -479,6 +489,8 @@ def run(data_dir,out,config,tr,members,device,cohorts=("friendly","challenging",
             print(f"{slug}: {len(case)} stages, {sum(r['verified_calls'] for r in case)} verified and "
                   f"{sum(r['full_menu_calls'] for r in case)} full calls; elapsed {(perf_counter()-tick)/60:.1f} min",
                   flush=True)
+        if budget_stop:
+            break
     completed_keys={(c["cohort"],int(c["geology"]),int(c["operators"]),
                      int(c["wells_per_operator"]),c["layout"]) for c in cells}
     failures=[f for f in failures if (f["cohort"],int(f["geology"]),int(f["operators"]),
@@ -643,8 +655,10 @@ def run_adaptive_solver_audit(data_dir,out,config,tr,members,device,
         pipe_multiple=2.,batch_size=32,adaptive_solver_budget_fraction=.15,
         adaptive_min_solver_calls=2,adaptive_hard_solver_budget_fraction=None,
         adaptive_pressure_tie_tolerance_pa=50_000.,adaptive_max_pressure_tie_checks=2,
-        additional_test_exclusions=(),resume_heldout=False):
+        additional_test_exclusions=(),resume_heldout=False,
+        total_runtime_budget_seconds=None):
     """Calibrate on validation geologies, then test one frozen policy on held-out cases."""
+    audit_start=perf_counter()
     out.mkdir(parents=True,exist_ok=True)
     calibration_out=out/"validation_calibration"
     test_out=out/"heldout_test"
@@ -733,7 +747,9 @@ def run_adaptive_solver_audit(data_dir,out,config,tr,members,device,
         adaptive_hard_solver_budget_fraction=adaptive_hard_solver_budget_fraction,
         adaptive_pressure_tie_tolerance_pa=adaptive_pressure_tie_tolerance_pa,
         adaptive_max_pressure_tie_checks=adaptive_max_pressure_tie_checks,
-        exclude=test_exclusions,resume=resume_heldout)
+        exclude=test_exclusions,resume=resume_heldout,
+        max_runtime_seconds=(None if total_runtime_budget_seconds is None else
+            max(0.,total_runtime_budget_seconds-(perf_counter()-audit_start))))
     calibration_meta=cal_meta
     test_meta=json.loads((test_out/"scenario.json").read_text(encoding="utf-8"))
     cal_ids={(str(c),int(g)) for c,g in calibration_meta["cohort_geology"]}
@@ -746,9 +762,27 @@ def run_adaptive_solver_audit(data_dir,out,config,tr,members,device,
     if (test_meta.get("incomplete_cases",0) or
             any(test_counts[c]<test_geologies_per_cohort for c in cohorts) or
             test_meta.get("completed_cases",0)<expected_completed):
-        raise RuntimeError(f"Incomplete held-out solver audit: sampled={test_counts}, "
-                           f"completed={test_meta.get('completed_cases')}/{expected_completed}, "
-                           f"failures={test_meta.get('incomplete_cases')}; no policy verdict is valid")
+        saved_layouts=json.loads((test_out/"layouts.json").read_text(encoding="utf-8")) \
+            if (test_out/"layouts.json").is_file() else []
+        completed_by_operator={}
+        for case in saved_layouts:
+            key=str(int(case["operators"]))
+            completed_by_operator[key]=completed_by_operator.get(key,0)+1
+        partial={"status":"partial","full_test_verdict_available":False,
+            "completed_cases":int(test_meta.get("completed_cases",0)),
+            "expected_cases":int(expected_completed),
+            "remaining_cases":max(0,int(expected_completed)-int(test_meta.get("completed_cases",0))),
+            "incomplete_solver_cases":int(test_meta.get("incomplete_cases",0)),
+            "planned_test_geologies_by_cohort":test_counts,
+            "planned_geologies_per_cohort":int(test_geologies_per_cohort),
+            "completed_cases_by_operator":completed_by_operator,
+            "case_execution_order":test_meta.get("case_execution_order"),
+            "note":"Descriptive interim results only. Do not use as a full adaptive-policy pass/fail or geology-level coverage claim."}
+        (out/"partial_audit_status.json").write_text(json.dumps(partial,indent=2),encoding="utf-8")
+        verdict={**partial,"recommendation":"continue_checkpointed_audit_or_report_as_partial"}
+        print("Adaptive held-out audit stopped with partial results:",json.dumps(verdict,sort_keys=True),flush=True)
+        print("Saved adaptive audit:",out,flush=True)
+        return summary,verdict
     states=pd.read_csv(test_out/"state_results.csv")
     menu_files=sorted(test_out.glob("action_menu_*.csv"))
     action_rows=pd.concat([pd.read_csv(path) for path in menu_files],ignore_index=True)

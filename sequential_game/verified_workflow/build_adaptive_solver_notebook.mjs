@@ -96,6 +96,7 @@ SHARED_PIPELINE_RATE_MULTIPLE = 2.0
 INFERENCE_BATCH = 32
 ADAPTIVE_AUDIT_OUT = Path("/kaggle/working/co2_adaptive_solver_audit")
 RESUME_SAVED_HELDOUT = True  # auto-import saved action menus from an attached partial-output dataset
+TOTAL_RUN_BUDGET_HOURS = 10.5  # leave 90 minutes before Kaggle's 12-hour ceiling for packaging
 
 CALIBRATION_CALLS_UPPER = len(COHORTS_TO_TEST) * CALIBRATION_GEOLOGIES_PER_COHORT * (2**8) * STAGES
 TEST_PROFILE_CALLS_PER_GEOLOGY = STAGES * len(LAYOUTS) * sum(
@@ -103,8 +104,8 @@ TEST_PROFILE_CALLS_PER_GEOLOGY = STAGES * len(LAYOUTS) * sum(
 TEST_CALLS_UPPER = len(COHORTS_TO_TEST) * TEST_GEOLOGIES_PER_COHORT * TEST_PROFILE_CALLS_PER_GEOLOGY
 print(f"Upper-bound exhaustive reference calls: {CALIBRATION_CALLS_UPPER + TEST_CALLS_UPPER:,} "
       f"plus Top-{TOP_K} replay calls. With 30 test geologies per cohort and six stages, "
-      f"budget about 8 hours for the held-out phase and 12–14 hours for a clean run on a T4. "
-      f"A matching saved six-stage validation calibration is reused automatically.")`);
+      f"this notebook caps the complete run at {TOTAL_RUN_BUDGET_HOURS:g} hours to leave time before Kaggle's hard timeout. "
+      f"A matching saved six-stage validation calibration is reused automatically; pending cases run n=2, then n=4, then n=8.")`);
 
 const sources = Object.fromEntries(Object.entries(sourceFiles).map(([name, sourcePath]) => [
   name,
@@ -246,7 +247,8 @@ summary, verdict = adaptive_retest.run_adaptive_solver_audit(
     adaptive_hard_solver_budget_fraction=ADAPTIVE_HARD_TOTAL_FRACTION,
     adaptive_pressure_tie_tolerance_pa=PRESSURE_TIE_TOLERANCE_MPA*1e6,
     adaptive_max_pressure_tie_checks=MAX_PRESSURE_TIE_CHECKS,
-    resume_heldout=RESUME_HELDOUT)
+    resume_heldout=RESUME_HELDOUT,
+    total_runtime_budget_seconds=TOTAL_RUN_BUDGET_HOURS*3600)
 display(summary.round(4))
 archive = shutil.make_archive("/kaggle/working/co2_adaptive_solver_audit_results", "zip",
                               root_dir=ADAPTIVE_AUDIT_OUT)
@@ -258,7 +260,7 @@ replaceSource(5, `## What the run does
 
 1. **Validation calibration:** For each of five geology cohorts, it samples 10 validation geologies. It runs the full 256-action, eight-operator menu for two stages on a baseline Top-3 reachable path. It measures each seed model's peak-pressure disagreement and actual solver residual, then fits one-sided, geology-level split-conformal pressure bounds. Ten geologies are the minimum scale used for a finite 90% conformal rank here; this remains empirical calibration. If a matching completed calibration already exists in /kaggle/working/co2_adaptive_solver_audit/validation_calibration, the notebook validates its dataset/checkpoint hashes and scenario settings, then reuses it instead of repeating the long solver phase.
 2. **Geology support check:** It records log-permeability percentiles/spread and porosity summaries for each calibration geology. If a test geology falls outside those descriptor ranges, the calibrated pressure intervals are not used to rule actions out. The policy still checks actions progressively instead of automatically solving the whole menu.
-3. **Held-out test:** It targets 30 fresh test geologies per cohort and crosses 2, 4 and 8 operators, one or two wells per operator (subject to the eight-well total), spread and clustered layouts, and six sequential stages. The full solver runs as an offline oracle. Adaptive calls are counted separately; each next stage follows the adaptive action, using the solver state only when that action was checked and the projected surrogate state otherwise. If an attached Kaggle input contains a saved partial audit with the matching scenario and checkpoint hashes, its completed case menus and stage rows are restored and completed cases are skipped. Pending cases run in increasing operator-count order, so partial sessions finish n=2 and n=4 evidence before spending time on n=8. The remaining cases run into a writable Kaggle working folder. The saved partial dataset must remain attached, and the final ZIP should be downloaded when the notebook finishes.
+3. **Held-out test:** It targets 30 fresh test geologies per cohort and crosses 2, 4 and 8 operators, one or two wells per operator (subject to the eight-well total), spread and clustered layouts, and six sequential stages. The full solver runs as an offline oracle. Adaptive calls are counted separately; each next stage follows the adaptive action, using the solver state only when that action was checked and the projected surrogate state otherwise. If an attached Kaggle input contains a saved partial audit with the matching scenario and checkpoint hashes, its completed case menus and stage rows are restored and completed cases are skipped. The audit stops at a completed-case boundary after at most 10.5 hours, leaving 90 minutes below Kaggle's 12-hour ceiling for output packaging. Pending cases run in increasing operator-count order, so n=2 then n=4 cases use the available time before n=8. If the audit remains incomplete, it writes partial_audit_status.json and a ZIP with saved results; that artifact is explicitly interim and contains no full-test pass/fail verdict. Keep the partial dataset attached for a later resume.
 
 ## The adaptive trigger
 
