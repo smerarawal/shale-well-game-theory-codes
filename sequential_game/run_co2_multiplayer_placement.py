@@ -67,7 +67,10 @@ def load_geologies(data_dir: Path, cohorts: list[str], per_cohort: int):
                 items.append({
                     "cohort": cohort,
                     "geology_seed": seed,
-                    "geology_index": int(z["geology_index"][i]),
+                    # Older/fresh-geology packs may omit this presentation-only
+                    # index while retaining the stable geology_seed key.
+                    "geology_index": (int(z["geology_index"][i])
+                                      if "geology_index" in z.files else seed),
                     "kx_mD": np.asarray(z["kx_mD"][i], dtype=np.float64),
                     "kz_mD": np.asarray(z["kz_mD"][i], dtype=np.float64),
                     "phi": np.asarray(z["phi"][i], dtype=np.float64),
