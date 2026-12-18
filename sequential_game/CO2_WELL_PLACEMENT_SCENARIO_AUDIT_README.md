@@ -4,7 +4,7 @@
 
 Open `CO2_WELL_PLACEMENT_SCENARIO_AUDIT_KAGGLE.ipynb`, attach the existing five-cohort CO₂ geology dataset, enable Internet for the Git clone, and use CPU. No surrogate checkpoint or GPU is required. The notebook expects `dataset_config.json` plus `test/{friendly,intermediate,challenging,tarbert,upper_ness}.npz`; the known `co2_multiwell_v1` input is a likely match if it contains those files. If Kaggle finds more than one matching input, set `DATA_DIR_OVERRIDE` in the setup cell to the intended dataset path.
 
-The default workload samples six whole held-out geologies per cohort, one seeded randomized site layout per geology, 12 balanced scenario rows, and six 30-day stages. This is a scenario screen, not enough by itself for rare-event guarantees. A 10.5-hour case-boundary budget leaves room under Kaggle's 12-hour limit. Each completed case appends to CSV outputs and `completed_cases.jsonl`; to resume after a kernel stop, attach the previous output as a Kaggle dataset and set `RESUME_FROM` to its mounted result folder.
+The six-hour profile samples four whole held-out geologies per cohort, one seeded randomized site layout per geology, six balanced scenario rows, and six 30-day stages: up to 120 geology × layout × scenario cases. A five-hour case-boundary solver budget leaves about an hour for Kaggle startup, plots, and ZIP packaging. This is a screening run, not enough by itself for rare-event guarantees. Each completed case appends to CSV outputs and `completed_cases.jsonl`; to resume after a kernel stop, attach the previous output as a Kaggle dataset and set `RESUME_FROM` to its mounted result folder.
 
 ## Synthetic choices and metrics
 
