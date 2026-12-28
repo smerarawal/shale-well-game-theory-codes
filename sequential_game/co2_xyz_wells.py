@@ -15,6 +15,7 @@ class Injector:
     radius_m: float = .1
     skin: float = 0.
     support_ft: tuple = ()  # optional transverse x,y,z widths for sensitivity tests
+    connection_spacing_ft: float | None = None  # fixed physical axial segment length
 
 
 def well_index(k1, k2, d1, d2, length, radius, skin):
@@ -66,28 +67,39 @@ def connections(well, solver, k, ref):
     lo, hi = sorted((a[axis], b[axis]))
     mid = .5*(a[2]+b[2])
     cfg = solver.cfg
-    for m in range(shape[axis]):
-        length = min(hi, (m+1)*sizes[axis])-max(lo, m*sizes[axis])
-        if length <= 1e-10:
+    if well.connection_spacing_ft is None:
+        edges = np.arange(shape[axis]+1)*sizes[axis]
+    else:
+        spacing = well.connection_spacing_ft*FT_TO_M
+        if not np.isfinite(spacing) or spacing <= 0:
+            raise ValueError("Fixed connection spacing must be finite and positive")
+        edges = np.r_[np.arange(lo,hi,spacing),hi]
+    cell_edges = np.arange(shape[axis]+1)*sizes[axis]
+    for left,right in zip(edges[:-1],edges[1:]):
+        overlap = np.minimum(min(hi,right),cell_edges[1:])-np.maximum(max(lo,left),cell_edges[:-1])
+        cells = np.flatnonzero(overlap>1e-10)
+        if not len(cells):
             continue
+        length = overlap[cells].sum()
         xyz = np.floor(pos).astype(int)
-        xyz[axis] = m
         indices, coeff = [], []
         length_wi = head = 0.
-        for ii, fi in weights[i]:
-            for jj, fj in weights[j]:
-                xyz[i], xyz[j] = ii, jj
-                cell = tuple(xyz[::-1])
-                length_part = length*fi*fj
-                wi = well_index(k[i][cell]*MD_TO_M2, k[j][cell]*MD_TO_M2, transverse[i],
-                                transverse[j], length_part, well.radius_m, well.skin)
-                # Hydrostatic brine datum at midpoint plus CO2 head to the cell centre.
-                dz = (cell[0]+.5)*solver.dz-mid
-                offset = ref[cell] + (cfg.rho_co2_kg_m3-cfg.rho_brine_kg_m3)*cfg.gravity_m_s2*dz
-                indices.append(np.ravel_multi_index(cell, ref.shape))
-                coeff.append(fi*fj)
-                length_wi += wi
-                head += fi*fj*offset
+        for m in cells:
+            xyz[axis] = m
+            for ii, fi in weights[i]:
+                for jj, fj in weights[j]:
+                    xyz[i], xyz[j] = ii, jj
+                    cell = tuple(xyz[::-1])
+                    length_part = overlap[m]*fi*fj
+                    wi = well_index(k[i][cell]*MD_TO_M2, k[j][cell]*MD_TO_M2, transverse[i],
+                                    transverse[j], length_part, well.radius_m, well.skin)
+                    # Hydrostatic brine datum at midpoint plus CO2 head to the cell centre.
+                    dz = (cell[0]+.5)*solver.dz-mid
+                    offset = ref[cell] + (cfg.rho_co2_kg_m3-cfg.rho_brine_kg_m3)*cfg.gravity_m_s2*dz
+                    indices.append(np.ravel_multi_index(cell, ref.shape))
+                    coeff.append(length_part/length)
+                    length_wi += wi
+                    head += length_part/length*offset
         yield indices, coeff, length_wi, head, length
 
 

@@ -46,7 +46,7 @@ def dispatch(actions, stage, capacity):
 
 def simulate(rock, actions, *, capacity=PIPE, width=0., kinetics=1., benchmark=False,
              law="mobile", dt=1., diffusivity=0., snapshot=None,
-             consistent_phase_fluxes=False, land_scanning=False):
+             consistent_phase_fluxes=False, land_scanning=False, completion_spacing=None):
     n = rock[0].shape[0]
     cfg = CO2XYZConfig(dx_ft=LENGTH[0]/n,dy_ft=LENGTH[1]/n,dz_ft=LENGTH[2]/n,
                        max_dt_s=dt*DAY,dissolution_model=law,
@@ -57,6 +57,9 @@ def simulate(rock, actions, *, capacity=PIPE, width=0., kinetics=1., benchmark=F
     state = initial_state(ref.shape)
     state["p_pa"] = ref.copy()
     wells = [well(i,a,width,benchmark) for i,a in enumerate(actions)]
+    if completion_spacing is not None:
+        wells = [replace(w,connection_spacing_ft=completion_spacing) if w is not None else None
+                 for w in wells]
     ids = [i for i,w in enumerate(wells) if w is not None]
     pv = rock[-1]*solver.cell_volume
     mass = 0.
