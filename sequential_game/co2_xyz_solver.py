@@ -53,6 +53,8 @@ class CO2XYZConfig:
     max_steps: int = 20000
     dissolution_model: str = "capacity"
     aqueous_diffusivity_m2_s: float = 0.0
+    consistent_phase_fluxes: bool = False
+    land_scanning: bool = False
 
     def __post_init__(self):
         if self.dissolution_model not in ("capacity", "mobile"):
@@ -249,7 +251,7 @@ class CO2XYZSolver:
                         control.solve(matrix, rhs.ravel(), mobility))
         return pressure.reshape(nz, ny, nx)
 
-    def _phase_fluxes(self, p, kx, ky, kz, lamw, lamg, gravity_sign):
+    def _phase_faces(self, p, kx, ky, kz, lamw, lamg, gravity_sign):
         cfg = self.cfg
         kxf = _harmonic(kx[:, :, :-1], kx[:, :, 1:])
         kyf = _harmonic(ky[:, :-1, :], ky[:, 1:, :])
@@ -269,11 +271,29 @@ class CO2XYZSolver:
         lyg = np.where(up_y, lamg[:, :-1, :], lamg[:, 1:, :])
         lzw = np.where(up_zw, lamw[:-1, :, :], lamw[1:, :, :])
         lzg = np.where(up_zg, lamg[:-1, :, :], lamg[1:, :, :])
-        qxw, qxg = kxf * lxw * self.ax / self.dx * drive_x, kxf * lxg * self.ax / self.dx * drive_x
-        qyw, qyg = kyf * lyw * self.ay / self.dy * drive_y, kyf * lyg * self.ay / self.dy * drive_y
-        qzw = kzf * lzw * self.az / self.dz * drive_zw
-        qzg = kzf * lzg * self.az / self.dz * drive_zg
-        return qxw, qyw, qxg, qyg, qzw, qzg
+        tx, ty, tz = kxf*self.ax/self.dx, kyf*self.ay/self.dy, kzf*self.az/self.dz
+        coeffs = (tx*lxw, tx*lxg, ty*lyw, ty*lyg, tz*lzw, tz*lzg)
+        drives = (drive_x, drive_x, drive_y, drive_y, drive_zw, drive_zg)
+        return coeffs, drives
+
+    def _phase_fluxes(self, p, kx, ky, kz, lamw, lamg, gravity_sign):
+        coeffs, drives = self._phase_faces(p, kx, ky, kz, lamw, lamg, gravity_sign)
+        xw,xg,yw,yg,zw,zg = [coeff * drive for coeff,drive in zip(coeffs,drives)]
+        return xw,yw,xg,yg,zw,zg
+
+    def _upwind_pressure(self, old, phi, rock, lamw, lamg, qwell, dt, gravity, control):
+        coeffs, _ = self._phase_faces(old,*rock,lamw,lamg,gravity)
+        storage = phi*self.cell_volume*self.cfg.total_compressibility_pa_inv/dt
+        for _ in range(30):
+            p = self._pressure(old,phi,*coeffs,qwell,dt,gravity,control,lamw+lamg)
+            coeffs, drives = self._phase_faces(p,*rock,lamw,lamg,gravity)
+            xw,xg,yw,yg,zw,zg = [a*b for a,b in zip(coeffs,drives)]
+            source = control.rates() if control is not None else qwell
+            residual = storage*(p-old) + _divergence(xw+xg,yw+yg,zw+zg) - source
+            scale = max(np.max(abs(source)),np.max(abs(zw))+np.max(abs(zg)),1e-9)
+            if np.max(abs(residual)) <= 1e-14 + 1e-7*scale:
+                return p,(xw,yw,xg,yg,zw,zg)
+        raise RuntimeError("Upwind pressure and transport did not reach local volume balance")
 
     def _stable_dt(self, phi, sg_mobile, sg_trapped, qxw, qyw, qxg, qyg, qzw, qzg, wells):
         pv = phi * self.cell_volume
@@ -375,16 +395,21 @@ class CO2XYZSolver:
                 raise RuntimeError(f"stage exceeded max_steps={self.cfg.max_steps}; reduce rate/duration or coarsen grid")
             sg_mob, sg_trap = st["sg_mobile"], st["sg_trapped"]
             sw, lamw, lamg = self._mobilities(sg_mob, sg_trap)
-            faces = self._face_coefficients(kx, ky, kz, lamw, lamg)
+            if not self.cfg.consistent_phase_fluxes:
+                faces = self._face_coefficients(kx, ky, kz, lamw, lamg)
             dt = min(time_left, self.cfg.max_dt_s)
             cfl_ok = False
             for _ in range(64):
-                p_new = self._pressure(st["p_pa"], poro, *faces, qwell, dt, gravity_sign,
-                                       control, lamw + lamg if control is not None else None)
+                if self.cfg.consistent_phase_fluxes:
+                    p_new, fluxes = self._upwind_pressure(st["p_pa"],poro,(kx,ky,kz),
+                                                         lamw,lamg,qwell,dt,gravity_sign,control)
+                else:
+                    p_new = self._pressure(st["p_pa"], poro, *faces, qwell, dt, gravity_sign,
+                                           control, lamw + lamg if control is not None else None)
+                    fluxes = self._phase_fluxes(p_new,kx,ky,kz,lamw,lamg,gravity_sign)
                 if control is not None:
                     qgas = control.rates()
                     wells = [(*idx, qgas[idx]) for idx in zip(*np.nonzero(qgas))]
-                fluxes = self._phase_fluxes(p_new, kx, ky, kz, lamw, lamg, gravity_sign)
                 qxw, qyw, qxg, qyg, qzw, qzg = fluxes
                 stable = self._stable_dt(poro, sg_mob, sg_trap, qxw, qyw, qxg, qyg, qzw, qzg, wells)
                 if stable >= dt * (1.0 - 1e-10):
@@ -408,7 +433,13 @@ class CO2XYZSolver:
             sg_max = np.maximum(st["sg_max"], gas_total_candidate)
             retreat = gas_total_candidate < previous_total - 1e-12
             target = sg_max / (1.0 + self.cfg.land_coefficient * sg_max)
-            sg_trap_new = np.maximum(sg_trap, np.where(retreat, np.minimum(gas_total_candidate, target), sg_trap))
+            trapped_target = np.minimum(gas_total_candidate,target)
+            if self.cfg.land_scanning and self.cfg.land_coefficient > 0:
+                # Land scanning relation for connected gas above residual saturation.
+                excess = np.maximum(gas_total_candidate-target,0.)
+                mobile = .5*(excess+np.sqrt(excess**2+4*excess/self.cfg.land_coefficient))
+                trapped_target = np.clip(gas_total_candidate-mobile,0,gas_total_candidate)
+            sg_trap_new = np.maximum(sg_trap,np.where(retreat,trapped_target,sg_trap))
             sg_mob_new = gas_total_candidate - sg_trap_new
 
             sw_new = 1.0 - sg_mob_new - sg_trap_new
