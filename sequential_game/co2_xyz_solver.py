@@ -51,8 +51,11 @@ class CO2XYZConfig:
     transport_cfl: float = 0.35
     max_dt_s: float = 86400.0
     max_steps: int = 20000
+    dissolution_model: str = "capacity"
 
     def __post_init__(self):
+        if self.dissolution_model not in ("capacity", "mobile"):
+            raise ValueError("Unknown dissolution model")
         positive = (self.dx_ft, self.dy_ft, self.dz_ft, self.gravity_m_s2,
                     self.mu_brine_pa_s, self.mu_co2_pa_s,
                     self.rho_brine_kg_m3, self.rho_co2_kg_m3,
@@ -187,7 +190,7 @@ class CO2XYZSolver:
         tzw, tzg = kzf * lzw * self.az / self.dz, kzf * lzg * self.az / self.dz
         return txw, txg, tyw, tyg, tzw, tzg
 
-    def _pressure(self, p_old, phi, txw, txg, tyw, tyg, tzw, tzg, qwell, dt, gravity_sign):
+    def _pressure(self, p_old, phi, txw, txg, tyw, tyg, tzw, tzg, qwell, dt, gravity_sign, control=None, mobility=None):
         nz, ny, nx = p_old.shape
         n = nz * ny * nx
         accum = phi * self.cfg.total_compressibility_pa_inv * self.cell_volume / dt
@@ -229,6 +232,8 @@ class CO2XYZSolver:
         cols.append(idx)
         vals.append(diag.ravel())
         row_idx, col_idx, values = np.concatenate(rows), np.concatenate(cols), np.concatenate(vals)
+        if control is not None and coo_matrix is None:
+            raise ImportError("Controlled wells require SciPy")
         if coo_matrix is None:
             if n > 4096:
                 raise ImportError("SciPy is required for 3D grids with more than 4096 cells")
@@ -237,7 +242,8 @@ class CO2XYZSolver:
             pressure = np.linalg.solve(matrix, rhs.ravel())
         else:
             matrix = coo_matrix((values, (row_idx, col_idx)), shape=(n, n)).tocsr()
-            pressure = spsolve(matrix, rhs.ravel())
+            pressure = (spsolve(matrix, rhs.ravel()) if control is None else
+                        control.solve(matrix, rhs.ravel(), mobility))
         return pressure.reshape(nz, ny, nx)
 
     def _phase_fluxes(self, p, kx, ky, kz, lamw, lamg, gravity_sign):
@@ -300,7 +306,7 @@ class CO2XYZSolver:
                 "dissolved_kg": dissolved_kg, "total_co2_kg": mobile_kg + trapped_kg + dissolved_kg}
 
     def advance(self, kx_mD, ky_mD, kz_mD, phi, state, wells, duration_s,
-                *, gravity_sign=1, save_snapshots=False):
+                *, gravity_sign=1, save_snapshots=False, control=None):
         """Advance one stage; wells are (z,y,x,rate_m3_s) point-cell sources."""
         kx, ky, kz, poro = self._validate_fields(kx_mD, ky_mD, kz_mD, phi)
         if gravity_sign not in (-1, 0, 1):
@@ -324,6 +330,10 @@ class CO2XYZSolver:
                 or np.any(st["c_dissolved_kg_m3"] < 0)):
             raise ValueError("state contains invalid saturation or dissolved concentration")
 
+        if control is not None:
+            if wells or gravity_sign != 1 or control.ref.shape != shape:
+                raise ValueError("Control needs matching geometry, gravity and no prescribed sources")
+            control.reset()
         start = self.component_masses(st, poro)
         initial_pressure = st["p_pa"].copy()
         qwell = np.zeros(shape, dtype=np.float64)
@@ -347,7 +357,11 @@ class CO2XYZSolver:
             dt = min(time_left, self.cfg.max_dt_s)
             cfl_ok = False
             for _ in range(64):
-                p_new = self._pressure(st["p_pa"], poro, *faces, qwell, dt, gravity_sign)
+                p_new = self._pressure(st["p_pa"], poro, *faces, qwell, dt, gravity_sign,
+                                       control, lamw + lamg if control is not None else None)
+                if control is not None:
+                    qgas = control.rates()
+                    wells = [(*idx, qgas[idx]) for idx in zip(*np.nonzero(qgas))]
                 fluxes = self._phase_fluxes(p_new, kx, ky, kz, lamw, lamg, gravity_sign)
                 qxw, qyw, qxg, qyg, qzw, qzg = fluxes
                 stable = self._stable_dt(poro, sg_mob, sg_trap, qxw, qyw, qxg, qyg, qzw, qzg, wells)
@@ -358,6 +372,8 @@ class CO2XYZSolver:
             if not cfl_ok:
                 raise RuntimeError("could not satisfy 3D transport CFL bound after 64 pressure/transport iterations")
 
+            if control is not None:
+                control.accept(dt, p_new)
             old_mass = self.component_masses(st, poro)["total_co2_kg"]
             pv = poro * self.cell_volume
             sg_candidate = sg_mob - dt * _divergence(qxg, qyg, qzg) / pv + dt * qgas / pv
@@ -379,7 +395,14 @@ class CO2XYZSolver:
             water_volume = pv * sw_new
             capacity = np.maximum(self.cfg.solubility_kg_m3_brine * water_volume - dissolved_mass, 0.0)
             mobile_mass = self.cfg.rho_co2_kg_m3 * pv * sg_mob_new
-            transfer = np.minimum(mobile_mass, capacity * (1.0 - np.exp(-self.cfg.dissolution_rate_s_inv * dt)))
+            if self.cfg.dissolution_model == "mobile":
+                # Hypothesis: finite contact scales with available mobile gas, not cell volume.
+                limit = self.cfg.solubility_kg_m3_brine * water_volume
+                deficit = np.divide(capacity, limit, out=np.zeros_like(limit), where=limit > 0)
+                fraction = -np.expm1(-self.cfg.dissolution_rate_s_inv * deficit * dt)
+                transfer = np.minimum(capacity, mobile_mass * fraction)
+            else:
+                transfer = np.minimum(mobile_mass, capacity * (1.0 - np.exp(-self.cfg.dissolution_rate_s_inv * dt)))
             mobile_mass -= transfer
             dissolved_mass += transfer
             sg_mob_new = mobile_mass / (self.cfg.rho_co2_kg_m3 * pv)
