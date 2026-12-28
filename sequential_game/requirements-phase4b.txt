@@ -1,0 +1,6 @@
+numpy
+scipy
+pandas
+matplotlib
+pytest
+cvxopt==1.3.3
