@@ -33,3 +33,26 @@ Run from sequential_game after installing the requirements and making the Phase 
     python -m pytest -q test_phase4c.py test_phase4b.py test_phase4.py test_co2_xyz_wells.py test_co2_3d_study.py test_co2_xz_solver.py verified_workflow/test_adaptive_policy.py
 
 JSON checkpoints save one complete profile at a time. Resume with the same inputs and settings. The results archive includes the scalar and spatial checks, complete fine-grid game payoffs and maximum feasible unilateral gains, the two failure diagnostics, benchmark tables and raw fields for the grid comparison. Read label_config.json for the training decision and scalar.csv for profile-level eligibility. The 24³/32³ grids are comparison resolutions, with training approval withheld pending stronger spatial convergence and geological validation.
+
+## Local results
+
+The main run completed 5,159 joint profiles in 20.3 minutes using six local workers. The targeted follow-ups add two 32³ profiles and 12 footprint-scan profiles. All 67 selected regression tests passed.
+
+| Grid pair | Scalar pass | Screen agreement | Combined scalar and spatial pass |
+|---|---:|---:|---:|
+| 12³ and 16³ | 45/47 | 47/47 | 9/47 |
+| 12³ and 24³ | 25/47 | 41/47 | 7/47 |
+| 16³ and 24³ | 29/47 | 41/47 | 7/47 |
+
+The worst 16³-to-24³ differences were 0.04665 MPa in peak pressure, 1.74% in delivered mass, 8.97 percentage points in end-of-injection dissolved share and 0.214 in peak mobile saturation. This gives a concrete hold on bulk 3D training labels despite the closer agreement between 12³ and 16³.
+
+At full width and daily steps, Tarbert replicate 0 had a 16³-to-24³ dissolved-share difference of 1.74 percentage points and a peak mobile saturation difference of 0.013. It passed the scalar checks against 32³ at 24³, while stage-six plume overlap was only 0.648. Upper Ness replicate 2 had a 16³-to-24³ peak mobile saturation difference of 0.182, and halving the step left it at 0.182 to three decimals. The 24³-to-32³ pressure difference there was 0.0138 MPa and stage-six plume overlap was 0.514. The additional width trials failed the spatial screen for both maps. This sensitivity points to grid resolution and the well representation. It does not identify a physically calibrated footprint.
+
+| Game | Identical 12³ and 16³ sets | Original 8³ choices still retained at 16³ |
+|---|---:|---:|
+| Open Nash | 13/15 maps | 10/16 choices |
+| Screened Nash | 14/15 maps | 11/16 choices |
+| Open planner | 14/15 maps | 18/25 choices |
+| Screened planner | 12/15 maps | 18/25 choices |
+
+Every game had at least one pure Nash equilibrium. The game check covers both grids exhaustively in the original action menu, with the full fixed footprint and diffusion. The 24³ reference covers selected profile replays. Exact game results at 24³ and the expanded Phase 4B menu are outside this comparison. The screen checks model pressure buildup at stage ends and makes no field safety claim.
