@@ -45,11 +45,11 @@ def dispatch(actions, stage, capacity):
 
 
 def simulate(rock, actions, *, capacity=PIPE, width=0., kinetics=1., benchmark=False,
-             law="mobile", dt=1.):
+             law="mobile", dt=1., diffusivity=0., snapshot=None):
     n = rock[0].shape[0]
     cfg = CO2XYZConfig(dx_ft=LENGTH[0]/n,dy_ft=LENGTH[1]/n,dz_ft=LENGTH[2]/n,
                        max_dt_s=dt*DAY,dissolution_model=law,
-                       dissolution_rate_s_inv=2e-7*kinetics)
+                       dissolution_rate_s_inv=2e-7*kinetics, aqueous_diffusivity_m2_s=diffusivity)
     solver = CO2XYZSolver(cfg)
     ref = hydrostatic_pressure_field((n,)*3,cfg)
     state = initial_state(ref.shape)
@@ -103,6 +103,8 @@ def simulate(rock, actions, *, capacity=PIPE, width=0., kinetics=1., benchmark=F
                         tag+"_dispatch":planned[i]*factor,tag+"_bhp_MPa":bhp[i]/1e6,
                         tag+"_curtailed_days":days[i]})
         rows.append(row)
+        if snapshot is not None:
+            snapshot(stage, state, p)
     return rows
 
 

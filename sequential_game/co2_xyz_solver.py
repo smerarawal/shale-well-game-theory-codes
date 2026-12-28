@@ -52,10 +52,13 @@ class CO2XYZConfig:
     max_dt_s: float = 86400.0
     max_steps: int = 20000
     dissolution_model: str = "capacity"
+    aqueous_diffusivity_m2_s: float = 0.0
 
     def __post_init__(self):
         if self.dissolution_model not in ("capacity", "mobile"):
             raise ValueError("Unknown dissolution model")
+        if not np.isfinite(self.aqueous_diffusivity_m2_s) or self.aqueous_diffusivity_m2_s < 0:
+            raise ValueError("Aqueous diffusivity must be finite and nonnegative")
         positive = (self.dx_ft, self.dy_ft, self.dz_ft, self.gravity_m_s2,
                     self.mu_brine_pa_s, self.mu_co2_pa_s,
                     self.rho_brine_kg_m3, self.rho_co2_kg_m3,
@@ -296,6 +299,25 @@ class CO2XYZSolver:
             raise FloatingPointError("dissolved-CO2 transport produced negative mass; reduce timestep")
         return np.maximum(mass, 0.0)
 
+    def diffuse_dissolved_mass(self, mass, water_volume, dt):
+        """Diffuse in connected brine at fixed water volume with closed boundaries."""
+        diffusivity = self.cfg.aqueous_diffusivity_m2_s
+        if diffusivity == 0:
+            return mass
+        lengths = (self.dx, self.dy, self.dz)
+        pairs = ((np.s_[:, :, :-1], np.s_[:, :, 1:]),
+                 (np.s_[:, :-1, :], np.s_[:, 1:, :]),
+                 (np.s_[:-1, :, :], np.s_[1:, :, :]))
+        conductance = [diffusivity * _harmonic(water_volume[a], water_volume[b]) / spacing**2
+                       for (a, b), spacing in zip(pairs, lengths)]
+        # Harmonic face volume gives a per-cell rate bound of 4D sum(1/h²).
+        steps = max(1, int(np.ceil(4 * diffusivity * dt * sum(h**-2 for h in lengths))))
+        for _ in range(steps):
+            c = np.divide(mass, water_volume, out=np.zeros_like(mass), where=water_volume > 0)
+            rates = [g * (c[a] - c[b]) for g, (a, b) in zip(conductance, pairs)]
+            mass = mass - (dt / steps) * _divergence(*rates)
+        return mass
+
     def component_masses(self, state, phi):
         pv = np.asarray(phi, dtype=np.float64) * self.cell_volume
         mobile_kg = self.cfg.rho_co2_kg_m3 * float(np.sum(pv * state["sg_mobile"]))
@@ -393,6 +415,8 @@ class CO2XYZSolver:
             dissolved_mass = self._dissolved_transport(st["c_dissolved_kg_m3"], sw, poro,
                                                        qxw, qyw, qzw, dt)
             water_volume = pv * sw_new
+            if self.cfg.aqueous_diffusivity_m2_s:
+                dissolved_mass = self.diffuse_dissolved_mass(dissolved_mass, water_volume, dt)
             capacity = np.maximum(self.cfg.solubility_kg_m3_brine * water_volume - dissolved_mass, 0.0)
             mobile_mass = self.cfg.rho_co2_kg_m3 * pv * sg_mob_new
             if self.cfg.dissolution_model == "mobile":
