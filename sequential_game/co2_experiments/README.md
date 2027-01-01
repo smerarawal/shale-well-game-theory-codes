@@ -46,3 +46,16 @@ In investment.csv, A, B and AB specify who buys the shared alert. The default si
 In information.csv, the deadline projection extrapolates predicted buildup linearly and keeps the sink on after the first trigger. The friction-only group conditions the stress set on the correct friction coefficient. The known group gives the controller the correct synthetic stress parameters. A zero-crossing outcome in this screen is not a safety certificate.
 
 Run pilot_build.py after axes.py and gpu_build.py to generate Pilot_GPU_input.zip for CO2_3D_Pilot_GPU.ipynb. Its geology-only predictor uses one fixed request schedule with three whole-rock folds. The older plume notebook instead needs coarse simulated fields. Neither evaluates unseen controls.
+
+## 3D model comparison and additional trajectories
+
+Use CO2_3D_Architecture_T4.ipynb with only Pilot_GPU_input.zip from pilot_build.py. The new trajectories are intentionally excluded from model selection. The comparison reuses the pilot folds. Six learned variants × three folds × three initializations give 54 fits. Group by rock before interpreting uncertainty. A seed ensemble is a diagnostic and is not a calibrated safety gate.
+
+With dry_code and the simulation code on PYTHONPATH as above, run the following in the prepared working directory. Each worker owns two parent geologies. Run the three worker commands in parallel if memory allows. Use a fresh directory if any settings or solver code change.
+
+    python trajectory_batch.py 0
+    python trajectory_batch.py 1
+    python trajectory_batch.py 2
+    python trajectory_batch.py audit
+
+CPU_trajectories.zip contains six rock volumes, 24 trajectories, and a manifest of the 192 monthly records. The layout and schedule are crossed in four profiles. Layouts use the existing inner and outer pad coordinates, A vertical and B short. The two requested schedules swap full and ramp across operators. Preserve groups by parent in any future split. These are additional volumes relative to the nine-case pilot, not independent field observations. Keep profile 0 for a matched pilot comparison. A predictor for all profiles must receive well coordinates and requested controls, without using realized injection as a future input. Fields are indexed z, y, x, with pressures in MPa above hydrostatic. All limits and objectives remain exploratory.
