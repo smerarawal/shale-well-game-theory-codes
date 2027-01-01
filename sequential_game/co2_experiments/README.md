@@ -59,3 +59,19 @@ With dry_code and the simulation code on PYTHONPATH as above, run the following 
     python trajectory_batch.py audit
 
 CPU_trajectories.zip contains six rock volumes, 24 trajectories, and a manifest of the 192 monthly records. The layout and schedule are crossed in four profiles. Layouts use the existing inner and outer pad coordinates, A vertical and B short. The two requested schedules swap full and ramp across operators. Preserve groups by parent in any future split. These are additional volumes relative to the nine-case pilot, not independent field observations. Keep profile 0 for a matched pilot comparison. A predictor for all profiles must receive well coordinates and requested controls, without using realized injection as a future input. Fields are indexed z, y, x, with pressures in MPa above hydrostatic. All limits and objectives remain exploratory.
+
+## Action-conditioned surrogate and verification replay
+
+Use the same scratch environment as trajectory_batch.py. The fixed pilot_fields.npz comes from pilot_build.py. Keep all six transfer parents in trajectories, entirely separate from training_extra. Retain the preset geometry, solver and schedule settings. The commands below start with the three disjoint CPU jobs, which may also run in parallel.
+
+    for worker in 0 1 2; do python expand_batch.py "$worker" || exit 1; done
+    python expand_batch.py audit
+    python action_data.py
+
+Attach Action_input.zip alone to CO2_3D_Action_Replay.ipynb. The fixed joint architecture is refitted on the nine original pilot rocks. All 24 transfer profiles are withheld from fitting. The rollout adds six synthetic training volumes with four profiles each. The inner-only training ablation removes outer locations. The blind ablation sees aggregate requested volume and stage but no well positions or operator allocation. This is an exploratory comparison because training data and capacities differ. Use the blind versus action comparison to isolate action inputs. Training settings and loss weights are exploratory. There is no independent certification set.
+
+The network predicts the accepted fraction of planned post-pipeline volume. It allocates predicted cumulative mass with a bounded spatial distribution, predicts a plume mask, and uses the closed-system pressure-storage identity. This conserves predicted mass, which may differ from reference mass. Recurrence feeds back detached predictions. Masks use the original 1% cutoff. Gas volume, rock fields and pressure use z,y,x indexing.
+
+The 0.35 MPa formation screen is inherited from phase4b_analysis.py. It checks monthly maximum buildup, not absolute pressure, continuous-time extrema or field safety. In each replay, residual margins use the other five transfer parents. These overlapping sets give descriptive results only. A verification means looking up one entire saved profile. No live solver is called on Kaggle. Costs exclude labels and calibration. Compare against fixed-order verification as well as exhaustive lookup. Unseen-layout profiles always go to verification under the margin policy. Rankings stop at the first verified feasible proposal and can lose injected mass. Report missed feasible cases and regret alongside calls.
+
+To inspect the historical joint ensemble, run python pilot_screen_replay.py /path/to/Architecture_results.zip --save in the same directory as pilot_fields.npz. The prior-stage replay uses overlapping cross-validation fits and is strictly diagnostic.
